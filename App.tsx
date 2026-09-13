@@ -2,10 +2,11 @@ import { StatusBar } from "expo-status-bar";
 import { BlurView } from "expo-blur";
 import { LinearGradient } from "expo-linear-gradient";
 import { Ionicons } from "@expo/vector-icons";
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Image,
   ImageBackground,
+  Modal,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -13,11 +14,19 @@ import {
   TextInput,
   View
 } from "react-native";
-import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
-import { fetchTrending, fetchVideoDetails, NovaApiItem, NovaCategory, searchVideos } from "./src/services/novaApi";
+import { SafeAreaProvider, SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
+import { CategoryPill } from "./src/components/CategoryPill";
+import { HeroMediaCard } from "./src/components/HeroMediaCard";
+import { IconButton } from "./src/components/IconButton";
+import { MediaRow } from "./src/components/MediaRow";
+import { MiniPlayerBar } from "./src/components/MiniPlayerBar";
+import { Audio, AVPlaybackStatus, ResizeMode, Video as ExpoVideo } from "expo-av";
+import { fetchSuggestions, fetchTrending, fetchVideoDetails, getAudioPlayback, getPlayback, getStreamProxyUrl, NovaApiItem, NovaCategory, NovaDownloadFormat, searchVideos } from "./src/services/novaApi";
+import { theme } from "./src/theme";
 
 type TabKey = "home" | "library" | "downloads" | "settings";
 type Screen = "tabs" | "search" | "details" | "videoPlayer" | "audioPlayer";
+type PlaybackMode = "none" | "video" | "audio";
 type Format = "Video - 1080p (MP4)" | "Video - 720p (MP4)" | "Audio - MP3 (320kbps)";
 
 type Video = {
@@ -35,7 +44,10 @@ type Video = {
   category?: NovaCategory;
   source?: "mock" | "yt-dlp";
   url?: string;
-  formats?: NovaApiItem["formats"];
+  formats?: NovaDownloadFormat[];
+  streamUrl?: string;
+  playbackKind?: "video" | "audio";
+  streamHeaders?: Record<string, string>;
 };
 
 type Download = {
@@ -146,22 +158,169 @@ const initialDownloads: Download[] = [
   { id: "d3", video: videos[3], format: "Audio - MP3 (320kbps)", size: "8.4 MB", progress: 100, speed: "Completed", status: "completed" }
 ];
 
-const theme = {
-  bg: "#0E0D0B",
-  surface: "#1A1814",
-  card: "#1A1814",
-  cardSoft: "rgba(26,24,20,0.82)",
-  separator: "#302A22",
-  primary: "#D6A24A",
-  primary2: "#F0C978",
-  accent: "#06B6D4",
-  text: "#F4EFE6",
-  muted: "#AFA79A",
-  line: "#302A22"
+const PLAYBACK_FAIL_TEXT = "This video could not be played. Try another result.";
+const AUDIO_FAIL_TEXT = "Audio playback is not available for this video.";
+const PLAYER_STALL_MS = 8000;
+const PROXY_STALL_MS = 14000;
+
+function logPlayer(event: string, extra?: Record<string, unknown>) {
+  if (extra) console.log(`[NOVA][player] ${event}`, extra);
+  else console.log(`[NOVA][player] ${event}`);
+}
+
+function useInlineStream(video: Video) {
+  const [useProxy, setUseProxy] = useState(false);
+  const [streamError, setStreamError] = useState<string | null>(null);
+  const [buffering, setBuffering] = useState(false);
+  const sourceKindRef = useRef<"direct" | "proxy" | "failed">("direct");
+  const playedRef = useRef(false);
+  const stallRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearStall = () => {
+    if (stallRef.current) {
+      clearTimeout(stallRef.current);
+      stallRef.current = null;
+    }
+  };
+
+  const armStall = (proxy: boolean) => {
+    clearStall();
+    const kind = proxy ? "proxy" : "direct";
+    stallRef.current = setTimeout(() => {
+      if (playedRef.current) return;
+      failCurrent(kind, proxy ? "proxy stall" : "direct stall");
+    }, proxy ? PROXY_STALL_MS : PLAYER_STALL_MS);
+  };
+
+  const failCurrent = (source: "direct" | "proxy", reason: string, error?: string) => {
+    if (source !== sourceKindRef.current) {
+      logPlayer("ignore stale player error", { id: video.id, source, active: sourceKindRef.current, reason });
+      return;
+    }
+    if (source === "direct") {
+      logPlayer("direct stream failed", { id: video.id, reason, error });
+      const proxyUrl = getStreamProxyUrl(video.id);
+      logPlayer("proxy fallback starts", { id: video.id, uri: proxyUrl });
+      sourceKindRef.current = "proxy";
+      playedRef.current = false;
+      setUseProxy(true);
+      setBuffering(true);
+      armStall(true);
+      return;
+    }
+    logPlayer("proxy fallback failed", { id: video.id, reason, error });
+    sourceKindRef.current = "failed";
+    clearStall();
+    setStreamError(PLAYBACK_FAIL_TEXT);
+    setBuffering(false);
+  };
+
+  useEffect(() => {
+    sourceKindRef.current = "direct";
+    playedRef.current = false;
+    setUseProxy(false);
+    setStreamError(null);
+    setBuffering(Boolean(video.streamUrl && video.playbackKind === "video"));
+    clearStall();
+    if (video.streamUrl && video.playbackKind === "video") {
+      logPlayer("direct stream starts", {
+        id: video.id,
+        uri: video.streamUrl,
+        hasHeaders: Boolean(video.streamHeaders && Object.keys(video.streamHeaders).length)
+      });
+      armStall(false);
+    }
+    return () => clearStall();
+  }, [video.id, video.streamUrl, video.playbackKind]);
+
+  const sourceKind = useProxy ? "proxy" : "direct";
+  const source = useProxy
+    ? { uri: getStreamProxyUrl(video.id) }
+    : { uri: video.streamUrl as string, headers: video.streamHeaders };
+
+  const onError = (error?: unknown) => {
+    const message = typeof error === "string"
+      ? error
+      : error instanceof Error
+        ? error.message
+        : error
+          ? JSON.stringify(error)
+          : "expo-av onError";
+    logPlayer(sourceKind === "proxy" ? "expo-av error on proxy" : "expo-av error on direct", { id: video.id, error: message });
+    failCurrent(sourceKind, "expo-av", message);
+  };
+
+  const onStatus = (status: AVPlaybackStatus) => {
+    if (!status.isLoaded) {
+      setBuffering(true);
+      if (status.error) {
+        logPlayer("player status error", { id: video.id, error: status.error, source: sourceKind });
+        failCurrent(sourceKind, "status.error", status.error);
+      }
+      return { playing: false, buffering: true };
+    }
+    const isBuffering = Boolean(status.isBuffering) || !status.isPlaying;
+    setBuffering(isBuffering);
+    if (status.isPlaying && !playedRef.current) {
+      playedRef.current = true;
+      clearStall();
+      logPlayer(sourceKind === "proxy" ? "proxy playback playing" : "direct playback playing", { id: video.id });
+    }
+    return { playing: Boolean(status.isPlaying), buffering: isBuffering };
+  };
+
+  return { source, useProxy, streamError, buffering, onError, onStatus };
+}
+
+const MOCK_DOWNLOAD_FORMATS: NovaDownloadFormat[] = [
+  { formatId: "mock-4k", type: "video", quality: "4K", qualityLabel: "4K", ext: "mp4", filesizeLabel: "2.4 GB", hasVideo: true, hasAudio: true },
+  { formatId: "mock-1440", type: "video", quality: "1440p", qualityLabel: "1440p", ext: "mp4", filesizeLabel: "1.8 GB", hasVideo: true, hasAudio: false, requiresMerge: true },
+  { formatId: "mock-1080", type: "video", quality: "1080p", qualityLabel: "1080p", ext: "mp4", filesizeLabel: "1.2 GB", hasVideo: true, hasAudio: false, requiresMerge: true },
+  { formatId: "mock-720", type: "video", quality: "720p", qualityLabel: "720p", ext: "mp4", filesizeLabel: "856 MB", hasVideo: true, hasAudio: false, requiresMerge: true },
+  { formatId: "mock-480", type: "video", quality: "480p", qualityLabel: "480p", ext: "mp4", filesizeLabel: "420 MB", hasVideo: true, hasAudio: true },
+  { formatId: "mock-360", type: "video", quality: "360p", qualityLabel: "360p", ext: "mp4", filesizeLabel: "180 MB", hasVideo: true, hasAudio: true },
+  { formatId: "mock-m4a", type: "audio", quality: "M4A", qualityLabel: "M4A", ext: "m4a", filesizeLabel: "11.2 MB", hasAudio: true, hasVideo: false },
+  { formatId: "mock-mp3", type: "audio", quality: "MP3", qualityLabel: "MP3", ext: "mp3", filesizeLabel: "12.6 MB", hasAudio: true, hasVideo: false }
+];
+
+const DOWNLOAD_QUALITY_ORDER: Array<NovaDownloadFormat["quality"]> = ["4K", "1440p", "1080p", "720p", "480p", "360p", "M4A", "MP3"];
+
+function downloadFormatsFor(video: Video) {
+  const source = video.formats?.length ? video.formats : MOCK_DOWNLOAD_FORMATS;
+  return [...source].sort((left, right) => {
+    const leftKey = left.qualityLabel || left.quality;
+    const rightKey = right.qualityLabel || right.quality;
+    const leftIndex = DOWNLOAD_QUALITY_ORDER.indexOf(leftKey);
+    const rightIndex = DOWNLOAD_QUALITY_ORDER.indexOf(rightKey);
+    return (leftIndex < 0 ? 99 : leftIndex) - (rightIndex < 0 ? 99 : rightIndex);
+  });
+}
+
+function downloadRowTitle(format: NovaDownloadFormat) {
+  const label = format.qualityLabel || format.quality;
+  return format.type === "audio" ? `Audio • ${label}` : `Video • ${label}`;
+}
+
+function downloadRowMeta(format: NovaDownloadFormat) {
+  const ext = format.ext.toUpperCase();
+  if (format.type === "audio") return format.filesizeLabel || ext;
+  if (format.requiresMerge) return `${ext} • requires audio merge`;
+  return ext;
+}
+
+const HOME_REGION = (process.env.EXPO_PUBLIC_NOVA_REGION || process.env.NOVA_REGION || "MA").toUpperCase();
+
+const regionNames: Record<string, string> = {
+  MA: "Morocco",
+  FR: "France",
+  US: "United States",
+  GB: "United Kingdom",
+  ES: "Spain",
+  DE: "Germany"
 };
 
 const categoryLabel: Record<NovaCategory, string> = {
-  all: "Trending",
+  all: "Discover",
   trending: "Trending",
   music: "Music",
   podcasts: "Podcasts",
@@ -170,6 +329,14 @@ const categoryLabel: Record<NovaCategory, string> = {
   live: "Live"
 };
 
+function regionDisplayName(region = HOME_REGION) {
+  return regionNames[region] || region;
+}
+
+function homeRegionSubtitle(category: NovaCategory, region = HOME_REGION) {
+  return `${categoryLabel[category]} in ${regionDisplayName(region)}`;
+}
+
 function apiItemToVideo(item: NovaApiItem): Video {
   const thumbnail = item.thumbnail || item.thumbnails?.[0] || videos[0].thumb;
   return {
@@ -177,18 +344,25 @@ function apiItemToVideo(item: NovaApiItem): Video {
     title: item.title,
     channel: item.channel,
     views: item.views || "YouTube",
-    age: item.category === "live" ? "Live" : "yt-dlp",
+    age: item.category === "live" ? "Live" : "",
     duration: item.duration || "Live",
     hero: thumbnail,
     thumb: thumbnail,
     avatar: thumbnail,
     live: item.category === "live",
-    description: item.description || "Metadata loaded from local NOVA yt-dlp backend.",
+    description: item.description || "Metadata loaded from the local media backend.",
     category: item.category,
     source: item.source,
     url: item.url,
     formats: item.formats
   };
+}
+
+function publicMeta(...parts: Array<string | undefined>) {
+  return parts
+    .map((part) => String(part || "").trim())
+    .filter((part) => part && !/yt-?dlp/i.test(part))
+    .join(" · ");
 }
 
 function fallbackVideosFor(category: NovaCategory) {
@@ -206,7 +380,14 @@ export default function App() {
   const [favorites, setFavorites] = useState<string[]>(["chill"]);
   const [history, setHistory] = useState<string[]>(["weeknd", "chill", "tutorial"]);
   const [recentTerms, setRecentTerms] = useState(recentSearches);
-  const [miniPlayer, setMiniPlayer] = useState<Video | null>(videos[1]);
+  const [miniPlayerTrack, setMiniPlayerTrack] = useState<Video | null>(null);
+  const [playbackMode, setPlaybackMode] = useState<PlaybackMode>("none");
+  const [audioProgress, setAudioProgress] = useState(0);
+  const [audioPositionMillis, setAudioPositionMillis] = useState(0);
+  const [audioDurationMillis, setAudioDurationMillis] = useState(0);
+  const playbackModeRef = useRef<PlaybackMode>("none");
+  const videoRequestRef = useRef(0);
+  const audioRequestRef = useRef(0);
   const [showActions, setShowActions] = useState(false);
   const [homeCategory, setHomeCategory] = useState<NovaCategory>("music");
   const [homeItems, setHomeItems] = useState<Video[]>(fallbackVideosFor("music"));
@@ -216,6 +397,25 @@ export default function App() {
   const [searchLoading, setSearchLoading] = useState(false);
   const [searchOffline, setSearchOffline] = useState(false);
   const [detailsLoading, setDetailsLoading] = useState(false);
+  const [playbackResolving, setPlaybackResolving] = useState(false);
+  const [playbackError, setPlaybackError] = useState<string | null>(null);
+  const [upNext, setUpNext] = useState<Video[]>([]);
+  const [upNextLoading, setUpNextLoading] = useState(false);
+  const [upNextLoadingMore, setUpNextLoadingMore] = useState(false);
+  const [upNextHasMore, setUpNextHasMore] = useState(true);
+  const [upNextOffset, setUpNextOffset] = useState(0);
+  const upNextRequest = useRef(false);
+  const [audioError, setAudioError] = useState<string | null>(null);
+  const [miniAudioPlaying, setMiniAudioPlaying] = useState(false);
+  const soundRef = useRef<Audio.Sound | null>(null);
+  const inlineVideoRef = useRef<ExpoVideo | null>(null);
+  playbackModeRef.current = playbackMode;
+
+  useEffect(() => {
+    return () => {
+      soundRef.current?.unloadAsync().catch(() => undefined);
+    };
+  }, []);
 
   useEffect(() => {
     const timer = setInterval(() => {
@@ -250,7 +450,7 @@ export default function App() {
 
     setHomeLoading(true);
     setHomeOffline(false);
-    fetchTrending(homeCategory, "MA")
+    fetchTrending(homeCategory, HOME_REGION)
       .then((items) => {
         if (cancelled) return;
         const mapped = items.map(apiItemToVideo).filter((item) => item.thumb);
@@ -307,6 +507,75 @@ export default function App() {
     };
   }, [query, screen]);
 
+  useEffect(() => {
+    if (screen !== "details") return;
+    let cancelled = false;
+    upNextRequest.current = true;
+    setUpNext([]);
+    setUpNextOffset(0);
+    setUpNextHasMore(true);
+    setUpNextLoading(true);
+    setUpNextLoadingMore(false);
+    fetchSuggestions({
+      id: selectedVideo.id,
+      channel: selectedVideo.channel,
+      category: selectedVideo.category || "trending",
+      region: HOME_REGION,
+      limit: 10,
+      offset: 0
+    })
+      .then((result) => {
+        if (cancelled) return;
+        const mapped = result.items.map(apiItemToVideo).filter((item) => item.id !== selectedVideo.id && item.thumb);
+        setUpNext(mapped.length ? mapped : fallbackVideosFor(selectedVideo.category || "trending").filter((item) => item.id !== selectedVideo.id));
+        setUpNextOffset(result.items.length);
+        setUpNextHasMore(mapped.length ? result.hasMore : false);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setUpNext(fallbackVideosFor(selectedVideo.category || "trending").filter((item) => item.id !== selectedVideo.id));
+        setUpNextHasMore(false);
+      })
+      .finally(() => {
+        upNextRequest.current = false;
+        if (!cancelled) setUpNextLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+      upNextRequest.current = false;
+    };
+  }, [screen, selectedVideo.id, selectedVideo.channel, selectedVideo.category]);
+
+  const loadMoreSuggestions = () => {
+    if (screen !== "details" || upNextLoading || upNextLoadingMore || !upNextHasMore || upNextRequest.current) return;
+    upNextRequest.current = true;
+    setUpNextLoadingMore(true);
+    fetchSuggestions({
+      id: selectedVideo.id,
+      channel: selectedVideo.channel,
+      category: selectedVideo.category || "trending",
+      region: HOME_REGION,
+      limit: 10,
+      offset: upNextOffset
+    })
+      .then((result) => {
+        const incoming = result.items.map(apiItemToVideo).filter((item) => item.id !== selectedVideo.id && item.thumb);
+        setUpNextOffset((current) => current + result.items.length);
+        setUpNext((current) => {
+          const seen = new Set(current.map((item) => item.id));
+          const extra = incoming.filter((item) => !seen.has(item.id));
+          return extra.length ? [...current, ...extra] : current;
+        });
+        setUpNextHasMore(result.items.length > 0 && result.hasMore);
+      })
+      .catch(() => setUpNextHasMore(false))
+      .finally(() => {
+        upNextRequest.current = false;
+        setUpNextLoadingMore(false);
+      });
+  };
+
   const commitSearch = (term = query) => {
     const clean = term.trim();
     if (!clean) return;
@@ -314,8 +583,90 @@ export default function App() {
     setRecentTerms((items) => [clean, ...items.filter((item) => item.toLowerCase() !== clean.toLowerCase())].slice(0, 6));
   };
 
+  const playbackLookupId = (video: Video) => (
+    video.source === "yt-dlp" ? video.id : video.url?.includes("watch?v=") ? video.url : ""
+  );
+
+  const setPlaybackModeNow = (mode: PlaybackMode) => {
+    playbackModeRef.current = mode;
+    setPlaybackMode(mode);
+  };
+
+  const resetAudioProgress = () => {
+    setAudioProgress(0);
+    setAudioPositionMillis(0);
+    setAudioDurationMillis(0);
+  };
+
+  const applyAudioStatus = (status: AVPlaybackStatus) => {
+    if (playbackModeRef.current !== "audio") return;
+    if (!status.isLoaded) {
+      setMiniAudioPlaying(false);
+      return;
+    }
+    const duration = status.durationMillis || 0;
+    const position = status.positionMillis || 0;
+    setAudioPositionMillis(position);
+    setAudioDurationMillis(duration);
+    if (status.didJustFinish) {
+      setAudioProgress(1);
+      setMiniAudioPlaying(false);
+      return;
+    }
+    setMiniAudioPlaying(Boolean(status.isPlaying));
+    setAudioProgress(duration > 0 ? Math.min(1, Math.max(0, position / duration)) : 0);
+  };
+
+  const stopVideoSession = () => {
+    inlineVideoRef.current?.pauseAsync().catch(() => undefined);
+    inlineVideoRef.current?.unloadAsync().catch(() => undefined);
+    setPlaybackResolving(false);
+    setPlaybackError(null);
+    setSelectedVideo((current) => ({
+      ...current,
+      streamUrl: undefined,
+      streamHeaders: undefined,
+      playbackKind: undefined
+    }));
+  };
+
+  const unloadAudio = () => {
+    soundRef.current?.setOnPlaybackStatusUpdate(null);
+    soundRef.current?.stopAsync().catch(() => undefined);
+    soundRef.current?.unloadAsync().catch(() => undefined);
+    soundRef.current = null;
+    setMiniAudioPlaying(false);
+    resetAudioProgress();
+  };
+
+  const hideMiniPlayer = () => {
+    unloadAudio();
+    setMiniPlayerTrack(null);
+  };
+
+  const leaveDetails = () => {
+    if (playbackModeRef.current === "video") {
+      videoRequestRef.current += 1;
+      stopVideoSession();
+      setPlaybackModeNow("none");
+    }
+    setScreen("tabs");
+  };
+
   const openDetails = (video: Video) => {
-    setSelectedVideo(video);
+    videoRequestRef.current += 1;
+    audioRequestRef.current += 1;
+    setPlaybackModeNow("none");
+    hideMiniPlayer();
+    setPlaybackResolving(false);
+    setPlaybackError(null);
+    setSelectedVideo({
+      ...video,
+      streamUrl: undefined,
+      streamHeaders: undefined,
+      playbackKind: undefined
+    });
+    setAudioError(null);
     setHistory((items) => [video.id, ...items.filter((id) => id !== video.id)].slice(0, 12));
     setScreen("details");
     const lookupId = video.source === "yt-dlp" ? video.id : video.url?.includes("watch?v=") ? video.url : "";
@@ -327,7 +678,18 @@ export default function App() {
 
     fetchVideoDetails(lookupId)
       .then((item) => {
-        setSelectedVideo((current) => (current.id === video.id ? { ...current, ...apiItemToVideo(item) } : current));
+        setSelectedVideo((current) => (
+          current.id === video.id
+            ? {
+              ...current,
+              ...apiItemToVideo(item),
+              category: current.category || item.category,
+              streamUrl: current.streamUrl,
+              streamHeaders: current.streamHeaders,
+              playbackKind: current.playbackKind
+            }
+            : current
+        ));
       })
       .catch(() => {
         setSelectedVideo((current) => current);
@@ -336,15 +698,170 @@ export default function App() {
   };
 
   const playVideo = (video = selectedVideo) => {
-    setSelectedVideo(video);
-    setMiniPlayer(video);
-    setScreen("videoPlayer");
+    openDetails(video);
+    startPlayback(video);
+  };
+
+  const startPlayback = (video = selectedVideo) => {
+    const lookupId = playbackLookupId(video);
+    if (!lookupId) {
+      setPlaybackError(null);
+      return;
+    }
+
+    hideMiniPlayer();
+    setPlaybackModeNow("video");
+    const requestId = ++videoRequestRef.current;
+    audioRequestRef.current += 1;
+    setPlaybackResolving(true);
+    setPlaybackError(null);
+    setAudioError(null);
+    Audio.setAudioModeAsync({ playsInSilentModeIOS: true, staysActiveInBackground: false }).catch(() => undefined);
+    logPlayer("resolve playback", { id: lookupId });
+    getPlayback(lookupId)
+      .then((playback) => {
+        if (playbackModeRef.current !== "video" || requestId !== videoRequestRef.current) return;
+        if (playback.streamType === "audio") {
+          logPlayer("video resolve returned audio-only", { id: playback.id || video.id });
+          setPlaybackError(PLAYBACK_FAIL_TEXT);
+          setSelectedVideo({
+            ...video,
+            id: playback.id || video.id,
+            title: playback.title || video.title,
+            channel: playback.channel || video.channel,
+            thumb: playback.thumbnail || video.thumb,
+            hero: playback.thumbnail || video.hero,
+            avatar: playback.thumbnail || video.avatar,
+            duration: playback.duration || video.duration,
+            url: playback.sourceUrl || playback.url || video.url,
+            source: "yt-dlp",
+            formats: playback.formats?.length ? playback.formats : video.formats
+          });
+          return;
+        }
+        const next: Video = {
+          ...video,
+          id: playback.id || video.id,
+          title: playback.title || video.title,
+          channel: playback.channel || video.channel,
+          thumb: playback.thumbnail || video.thumb,
+          hero: playback.thumbnail || video.hero,
+          avatar: playback.thumbnail || video.avatar,
+          duration: playback.duration || video.duration,
+          url: playback.sourceUrl || playback.url || video.url,
+          source: "yt-dlp",
+          streamUrl: playback.streamUrl,
+          playbackKind: "video",
+          streamHeaders: playback.headers,
+          formats: playback.formats?.length ? playback.formats : video.formats
+        };
+        logPlayer("playback resolved", { id: next.id, streamType: "video", hasHeaders: Boolean(next.streamHeaders) });
+        setSelectedVideo(next);
+      })
+      .catch((error) => {
+        if (playbackModeRef.current !== "video" || requestId !== videoRequestRef.current) return;
+        logPlayer("playback resolve failed", { id: lookupId, error: String(error?.message || error) });
+        setPlaybackError(PLAYBACK_FAIL_TEXT);
+      })
+      .finally(() => {
+        if (playbackModeRef.current === "video" && requestId === videoRequestRef.current) setPlaybackResolving(false);
+      });
+  };
+
+  const toggleMiniAudio = () => {
+    const sound = soundRef.current;
+    if (!sound || playbackModeRef.current !== "audio") return;
+    sound.getStatusAsync().then((status) => {
+      if (!status.isLoaded) return;
+      if (status.isPlaying) {
+        sound.pauseAsync();
+        return;
+      }
+      const finished = status.didJustFinish || (
+        Boolean(status.durationMillis) &&
+        status.positionMillis >= (status.durationMillis || 0) - 200
+      );
+      if (finished) {
+        sound.setPositionAsync(0).then(() => sound.playAsync()).catch(() => undefined);
+        return;
+      }
+      sound.playAsync();
+    }).catch(() => undefined);
   };
 
   const playAudio = (video = selectedVideo) => {
-    setSelectedVideo(video);
-    setMiniPlayer(video);
-    setScreen("audioPlayer");
+    setPlaybackModeNow("audio");
+    const requestId = ++audioRequestRef.current;
+    videoRequestRef.current += 1;
+    stopVideoSession();
+    unloadAudio();
+    setAudioError(null);
+    setMiniPlayerTrack(video);
+
+    const lookupId = playbackLookupId(video);
+    if (!lookupId) {
+      hideMiniPlayer();
+      setPlaybackModeNow("none");
+      setAudioError(AUDIO_FAIL_TEXT);
+      return;
+    }
+
+    Audio.setAudioModeAsync({ playsInSilentModeIOS: true, staysActiveInBackground: false }).catch(() => undefined);
+    getAudioPlayback(lookupId)
+      .catch(() => {
+        if (!video.streamUrl) throw new Error(AUDIO_FAIL_TEXT);
+        return {
+          id: video.id,
+          title: video.title,
+          channel: video.channel,
+          thumbnail: video.thumb,
+          duration: video.duration,
+          streamUrl: video.streamUrl,
+          streamType: "audio" as const,
+          headers: video.streamHeaders,
+          sourceUrl: video.url,
+          formats: video.formats
+        };
+      })
+      .then(async (playback) => {
+        if (playbackModeRef.current !== "audio" || requestId !== audioRequestRef.current) return;
+        const next: Video = {
+          ...video,
+          id: playback.id || video.id,
+          title: playback.title || video.title,
+          channel: playback.channel || video.channel,
+          thumb: playback.thumbnail || video.thumb,
+          hero: playback.thumbnail || video.hero,
+          avatar: playback.thumbnail || video.avatar,
+          duration: playback.duration || video.duration,
+          url: playback.sourceUrl || video.url,
+          source: "yt-dlp",
+          formats: playback.formats?.length ? playback.formats : video.formats
+        };
+        const play = (uri: string, headers?: Record<string, string>) =>
+          Audio.Sound.createAsync(
+            { uri, headers },
+            { shouldPlay: true, progressUpdateIntervalMillis: 250 },
+            applyAudioStatus
+          );
+        unloadAudio();
+        if (playbackModeRef.current !== "audio" || requestId !== audioRequestRef.current) return;
+        const { sound } = await play(playback.streamUrl, playback.headers).catch(() => play(getStreamProxyUrl(next.id, { mode: "audio" })));
+        if (playbackModeRef.current !== "audio" || requestId !== audioRequestRef.current) {
+          sound.unloadAsync().catch(() => undefined);
+          return;
+        }
+        soundRef.current = sound;
+        sound.setOnPlaybackStatusUpdate(applyAudioStatus);
+        setMiniPlayerTrack(next);
+        setMiniAudioPlaying(true);
+      })
+      .catch(() => {
+        if (playbackModeRef.current !== "audio" || requestId !== audioRequestRef.current) return;
+        hideMiniPlayer();
+        setPlaybackModeNow("none");
+        setAudioError(AUDIO_FAIL_TEXT);
+      });
   };
 
   const addDownload = (format: Format, video = selectedVideo) => {
@@ -371,6 +888,11 @@ export default function App() {
     setFavorites((items) => (items.includes(video.id) ? items.filter((id) => id !== video.id) : [video.id, ...items]));
   };
 
+  const miniAudioProgress = audioDurationMillis > 0
+    ? Math.min(1, Math.max(0, audioPositionMillis / audioDurationMillis))
+    : audioProgress;
+  const visibleMiniPlayer = playbackMode === "audio" ? miniPlayerTrack : null;
+
   const content = screen === "search" ? (
     <SearchScreen
       query={query}
@@ -389,19 +911,50 @@ export default function App() {
       video={selectedVideo}
       isFavorite={favorites.includes(selectedVideo.id)}
       loading={detailsLoading}
-      onBack={() => setScreen("tabs")}
-      onPlay={() => playVideo()}
+      resolving={playbackResolving}
+      playbackError={playbackError}
+      audioError={audioError}
+      upNext={upNext}
+      upNextLoading={upNextLoading}
+      upNextLoadingMore={upNextLoadingMore}
+      upNextHasMore={upNextHasMore}
+      onLoadMore={loadMoreSuggestions}
+      onBack={leaveDetails}
+      onPlay={() => startPlayback()}
+      onFullscreen={() => setScreen("videoPlayer")}
       onAudio={() => playAudio()}
-      onDownload={addDownload}
       onFavorite={() => toggleFavorite()}
       onActions={() => setShowActions(true)}
+      onOpenSuggestion={openDetails}
+      playbackMode={playbackMode}
+      videoRef={inlineVideoRef as React.RefObject<ExpoVideo>}
+      miniPlayer={visibleMiniPlayer}
+      miniPlaying={miniAudioPlaying}
+      miniProgress={miniAudioProgress}
+      onToggleMiniAudio={toggleMiniAudio}
     />
   ) : screen === "videoPlayer" ? (
-    <VideoPlayerScreen video={selectedVideo} onBack={() => setScreen("tabs")} onAudio={() => playAudio()} />
+    <VideoPlayerScreen
+      video={selectedVideo}
+      videoRef={inlineVideoRef as React.RefObject<ExpoVideo>}
+      onBack={() => setScreen("details")}
+      onAudio={() => {
+        playAudio();
+        setScreen("details");
+      }}
+    />
   ) : screen === "audioPlayer" ? (
     <AudioPlayerScreen video={selectedVideo} onBack={() => setScreen("tabs")} onDetails={() => setScreen("details")} />
   ) : (
-    <TabsShell activeTab={activeTab} setActiveTab={setActiveTab} miniPlayer={miniPlayer} onMiniPress={() => setScreen("audioPlayer")}>
+    <TabsShell
+      activeTab={activeTab}
+      setActiveTab={setActiveTab}
+      miniPlayer={visibleMiniPlayer}
+      miniPlaying={miniAudioPlaying}
+      miniProgress={miniAudioProgress}
+      onMiniPress={() => undefined}
+      onMiniPlayPress={toggleMiniAudio}
+    >
       {activeTab === "home" && (
         <HomeScreen
           items={homeItems}
@@ -410,6 +963,12 @@ export default function App() {
           offline={homeOffline}
           onCategoryChange={setHomeCategory}
           onOpen={openDetails}
+          onPlay={playVideo}
+          onSave={(video) => toggleFavorite(video)}
+          onMore={(video) => {
+            setSelectedVideo(video);
+            setShowActions(true);
+          }}
           onSearch={() => setScreen("search")}
           onSettings={() => setActiveTab("settings")}
         />
@@ -473,19 +1032,35 @@ function TabsShell({
   activeTab,
   setActiveTab,
   miniPlayer,
+  miniPlaying,
+  miniProgress,
   onMiniPress,
+  onMiniPlayPress,
   children
 }: {
   activeTab: TabKey;
   setActiveTab: (tab: TabKey) => void;
   miniPlayer: Video | null;
+  miniPlaying?: boolean;
+  miniProgress?: number;
   onMiniPress: () => void;
+  onMiniPlayPress?: () => void;
   children: React.ReactNode;
 }) {
   return (
     <SafeAreaView style={styles.safe} edges={["left", "right", "bottom"]}>
       <View style={styles.main}>{children}</View>
-      {miniPlayer && <MiniPlayer video={miniPlayer} onPress={onMiniPress} />}
+      {miniPlayer && (
+        <MiniPlayerBar
+          title={miniPlayer.title}
+          channel={miniPlayer.channel}
+          thumb={miniPlayer.thumb}
+          progress={miniProgress}
+          playing={miniPlaying}
+          onPress={onMiniPress}
+          onPlayPress={onMiniPlayPress}
+        />
+      )}
       <View style={styles.tabBar}>
         <TabButton tab="home" activeTab={activeTab} label="Home" icon="home-outline" activeIcon="home" onPress={setActiveTab} />
         <TabButton tab="library" activeTab={activeTab} label="Library" icon="library-outline" activeIcon="library" onPress={setActiveTab} />
@@ -514,7 +1089,7 @@ function TabButton({
   const active = tab === activeTab;
   return (
     <Pressable style={styles.tabButton} onPress={() => onPress(tab)}>
-      <Ionicons name={active ? activeIcon : icon} size={22} color={active ? theme.primary2 : theme.muted} />
+      <Ionicons name={active ? activeIcon : icon} size={20} color={active ? theme.primary2 : theme.textMuted} />
       <Text style={[styles.tabLabel, active && styles.tabLabelActive]}>{label}</Text>
     </Pressable>
   );
@@ -527,6 +1102,9 @@ function HomeScreen({
   offline,
   onCategoryChange,
   onOpen,
+  onPlay,
+  onSave,
+  onMore,
   onSearch,
   onSettings
 }: {
@@ -536,53 +1114,65 @@ function HomeScreen({
   offline: boolean;
   onCategoryChange: (category: NovaCategory) => void;
   onOpen: (video: Video) => void;
+  onPlay: (video: Video) => void;
+  onSave: (video: Video) => void;
+  onMore: (video: Video) => void;
   onSearch: () => void;
   onSettings: () => void;
 }) {
-  const featured = items[0] || videos[0];
-  const feed = items.slice(1);
+  const [heroIndex, setHeroIndex] = useState(0);
+
+  useEffect(() => {
+    setHeroIndex(0);
+  }, [activeCategory, items]);
+
+  const featured = items[heroIndex] || items[0] || videos[0];
+  const feed = items.filter((_, index) => index !== Math.min(heroIndex, Math.max(items.length - 1, 0)));
+  const badgeCategory = featured.category && featured.category !== "all" ? featured.category : activeCategory === "all" ? "trending" : activeCategory;
+  const badgeLabel = categoryLabel[badgeCategory] === "Discover" ? "Trending" : categoryLabel[badgeCategory];
+  const mixed = activeCategory === "all";
+
   return (
     <View style={styles.homeNightjar}>
       <ScrollView contentContainerStyle={styles.homeNightjarContent} showsVerticalScrollIndicator={false}>
-        <Pressable style={styles.nightHero} onPress={() => onOpen(featured)}>
-          <Image source={{ uri: featured.hero }} style={styles.nightHeroImage} />
-          <LinearGradient colors={["rgba(7,8,12,0.04)", "rgba(7,8,12,0.26)", theme.bg]} style={StyleSheet.absoluteFill} />
-          <View style={styles.nightHeroActions}>
-            <Pressable style={styles.nightFloatingButton} onPress={onSearch}>
-              <Ionicons name="search" size={25} color={theme.text} />
-            </Pressable>
-            <Pressable style={[styles.nightFloatingButton, styles.nightSettingsButton]} onPress={onSettings}>
-              <Ionicons name="settings" size={25} color={theme.text} />
-            </Pressable>
-          </View>
-          <View style={styles.nightHeroCopy}>
-            <ContentPill label={offline ? "Offline fallback" : categoryLabel[featured.category || activeCategory]} icon={featured.live ? "radio-outline" : "videocam-outline"} />
-            <Text numberOfLines={2} style={styles.nightHeroTitle}>{featured.title}</Text>
-            <Text numberOfLines={1} style={styles.nightHeroMeta}>{featured.channel}</Text>
-            <View style={styles.heroDots}>
-              {[0, 1, 2, 3].map((dot) => <View key={dot} style={[styles.heroDot, dot === Math.min(items.length - 1, 0) && styles.heroDotActive]} />)}
-            </View>
-          </View>
-        </Pressable>
+        <HeroMediaCard
+          item={featured}
+          badge={badgeLabel}
+          dots={Math.min(4, items.length)}
+          activeDot={heroIndex}
+          onOpen={() => onOpen(featured)}
+          onSearch={onSearch}
+          onSettings={onSettings}
+          onDotPress={setHeroIndex}
+        />
         <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.nightFilters}>
           {homeCategories.map((category) => (
-            <Pressable key={category.key} style={[styles.nightFilter, activeCategory === category.key && styles.nightFilterActive]} onPress={() => onCategoryChange(category.key)}>
-              <Text style={[styles.nightFilterText, activeCategory === category.key && styles.nightFilterTextActive]}>{category.label}</Text>
-            </Pressable>
+            <CategoryPill
+              key={category.key}
+              label={category.label}
+              active={activeCategory === category.key}
+              onPress={() => onCategoryChange(category.key)}
+            />
           ))}
         </ScrollView>
         {(loading || offline) && (
           <View style={styles.homeStatus}>
-            <Ionicons name={offline ? "cloud-offline-outline" : "sync-outline"} size={16} color={theme.primary2} />
-            <Text style={styles.homeStatusText}>{loading ? "Loading yt-dlp metadata..." : "Backend offline, showing local mock content."}</Text>
+            <Ionicons name={offline ? "cloud-offline-outline" : "sync-outline"} size={15} color={theme.primary2} />
+            <Text style={styles.homeStatusText}>{loading ? "Loading videos..." : "Backend offline, showing local mock content."}</Text>
           </View>
         )}
         <View style={styles.nightFeed}>
           {feed.length === 0 && !loading && <EmptyState icon="videocam-outline" title="No items found" copy="Try another category or check the backend." />}
           {(feed.length ? feed : fallbackVideosFor(activeCategory).slice(1)).map((video) => (
-            <HomeListItem key={`night-${video.id}`} video={video} onOpen={onOpen} />
+            <MediaRow
+              key={`night-${video.id}`}
+              item={video}
+              badge={video.live ? "Live" : mixed ? categoryLabel[video.category || "trending"] : undefined}
+              onPress={() => onOpen(video)}
+            />
           ))}
         </View>
+        <View style={styles.homeScrollEnd} />
       </ScrollView>
     </View>
   );
@@ -611,28 +1201,26 @@ function SearchScreen({
   onOpen: (video: Video) => void;
   onPlay: (video: Video) => void;
 }) {
+  const insets = useSafeAreaInsets();
   return (
-    <ImageBackground source={{ uri: videos[2].hero }} blurRadius={28} style={styles.bgImage}>
-      <LinearGradient colors={["rgba(7,8,12,0.7)", theme.bg]} style={StyleSheet.absoluteFill} />
-      <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
+    <View style={styles.bgImage}>
+      <ScrollView contentContainerStyle={[styles.scrollContent, { paddingTop: insets.top + 12 }]} showsVerticalScrollIndicator={false}>
         <View style={styles.searchHeader}>
-          <Pressable style={styles.backCircle} onPress={onBack}>
-            <Ionicons name="chevron-back" size={22} color={theme.text} />
-          </Pressable>
+          <IconButton icon="chevron-back" onPress={onBack} />
           <View style={[styles.searchPill, styles.searchInputWrap]}>
-            <Ionicons name="search" size={18} color={theme.text} />
+            <Ionicons name="search" size={16} color={theme.muted} />
             <TextInput
               value={query}
               onChangeText={setQuery}
               placeholder="Search videos..."
-              placeholderTextColor={theme.muted}
+              placeholderTextColor={theme.textMuted}
               style={styles.searchInput}
               returnKeyType="search"
               onSubmitEditing={() => onCommitSearch()}
             />
             {query.length > 0 && (
               <Pressable onPress={() => setQuery("")}>
-                <Ionicons name="close" size={20} color={theme.text} />
+                <Ionicons name="close" size={16} color={theme.muted} />
               </Pressable>
             )}
           </View>
@@ -641,10 +1229,14 @@ function SearchScreen({
         {query.trim() ? (
           <>
             <Text style={styles.screenTitleSmall}>Search Results</Text>
-            {loading && <InlineStatus icon="sync-outline" text="Searching with yt-dlp..." />}
+            {loading && <InlineStatus icon="sync-outline" text="Searching..." />}
             {offline && <InlineStatus icon="cloud-offline-outline" text="Backend offline, showing local fallback results." />}
             {!loading && results.length === 0 && <EmptyState icon="search-outline" title="No results" copy="Try a different search query." />}
-            {results.map((video) => <ResultRow key={video.id} video={video} onOpen={onOpen} onPlay={onPlay} />)}
+            <View style={styles.searchResults}>
+              {results.map((video) => (
+                <MediaRow key={video.id} item={video} onPress={() => onOpen(video)} onPlay={() => onPlay(video)} />
+              ))}
+            </View>
           </>
         ) : (
           <>
@@ -668,7 +1260,7 @@ function SearchScreen({
           </>
         )}
       </ScrollView>
-    </ImageBackground>
+    </View>
   );
 }
 
@@ -686,7 +1278,7 @@ function HomeListItem({ video, onOpen }: { video: Video; onOpen: (video: Video) 
     <Pressable style={styles.homeListItem} onPress={() => onOpen(video)}>
       <Image source={{ uri: video.thumb }} style={styles.homeListThumb} />
       <View style={styles.homeListCopy}>
-        <ContentPill label={video.live ? "Live" : "Music"} icon={video.live ? "radio-outline" : "videocam-outline"} />
+        <ContentPill label={video.live ? "Live" : categoryLabel[video.category || "trending"]} icon={video.live ? "radio-outline" : "videocam-outline"} />
         <Text numberOfLines={2} style={styles.homeListTitle}>{video.title}</Text>
         <Text numberOfLines={1} style={styles.homeListMeta}>{video.channel} · {video.duration}</Text>
       </View>
@@ -699,86 +1291,309 @@ function DetailsScreen({
   video,
   isFavorite,
   loading,
+  resolving,
+  playbackError,
+  audioError,
+  upNext,
+  upNextLoading,
+  upNextLoadingMore,
+  upNextHasMore,
+  onLoadMore,
   onBack,
   onPlay,
+  onFullscreen,
   onAudio,
-  onDownload,
   onFavorite,
-  onActions
+  onActions,
+  onOpenSuggestion,
+  playbackMode,
+  videoRef,
+  miniPlayer,
+  miniPlaying,
+  miniProgress,
+  onToggleMiniAudio
 }: {
   video: Video;
   isFavorite: boolean;
   loading: boolean;
+  resolving: boolean;
+  playbackError: string | null;
+  audioError: string | null;
+  upNext: Video[];
+  upNextLoading: boolean;
+  upNextLoadingMore: boolean;
+  upNextHasMore: boolean;
+  onLoadMore: () => void;
   onBack: () => void;
   onPlay: () => void;
+  onFullscreen: () => void;
   onAudio: () => void;
-  onDownload: (format: Format) => void;
   onFavorite: () => void;
   onActions: () => void;
+  onOpenSuggestion: (video: Video) => void;
+  playbackMode: PlaybackMode;
+  videoRef: React.RefObject<ExpoVideo>;
+  miniPlayer: Video | null;
+  miniPlaying: boolean;
+  miniProgress: number;
+  onToggleMiniAudio: () => void;
 }) {
+  const insets = useSafeAreaInsets();
+  const hideTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const playingRef = useRef(false);
+  const [showFormats, setShowFormats] = useState(false);
+  const [downloadNotice, setDownloadNotice] = useState(false);
+  const [overlayVisible, setOverlayVisible] = useState(true);
+  const { source, useProxy, streamError, buffering, onError, onStatus } = useInlineStream(video);
+  const formats = downloadFormatsFor(video);
+  const videoMode = playbackMode === "video";
+  const hasStream = Boolean(video.streamUrl);
+  const playerError = videoMode ? streamError || playbackError : null;
+  const inlineVideo = videoMode && hasStream && video.playbackKind === "video" && !playerError;
+  const showLoading = videoMode && (resolving || (inlineVideo && buffering));
+
+  useEffect(() => {
+    if (videoMode) return;
+    videoRef.current?.pauseAsync().catch(() => undefined);
+    videoRef.current?.unloadAsync().catch(() => undefined);
+  }, [videoMode]);
+
+  const clearHideTimer = () => {
+    if (hideTimer.current) {
+      clearTimeout(hideTimer.current);
+      hideTimer.current = null;
+    }
+  };
+
+  const scheduleHide = () => {
+    clearHideTimer();
+    hideTimer.current = setTimeout(() => setOverlayVisible(false), 2000);
+  };
+
+  const revealOverlay = () => {
+    setOverlayVisible(true);
+    if (playingRef.current) scheduleHide();
+  };
+
+  const onVideoStatus = (status: AVPlaybackStatus) => {
+    const next = onStatus(status);
+    if (!next.playing || next.buffering) {
+      playingRef.current = next.playing;
+      setOverlayVisible(true);
+      clearHideTimer();
+      return;
+    }
+    const justStarted = !playingRef.current;
+    playingRef.current = true;
+    if (justStarted) {
+      setOverlayVisible(true);
+      scheduleHide();
+    }
+  };
+
+  useEffect(() => {
+    setShowFormats(false);
+    setDownloadNotice(false);
+    setOverlayVisible(true);
+    playingRef.current = false;
+    clearHideTimer();
+    return () => clearHideTimer();
+  }, [video.id, video.streamUrl]);
+
   return (
     <SafeAreaView style={styles.safe} edges={["left", "right", "bottom"]}>
-      <ScrollView style={styles.detailScreen} showsVerticalScrollIndicator={false}>
-        <ImageBackground source={{ uri: video.hero }} style={styles.detailHero}>
-          <LinearGradient colors={["rgba(7,8,12,0.12)", "rgba(7,8,12,0.78)", theme.bg]} style={StyleSheet.absoluteFill} />
-          <View style={styles.floatingTop}>
-            <IconCircle icon="chevron-back" onPress={onBack} />
-            <View style={styles.headerActions}>
-              <IconCircle icon="tv-outline" />
-              <IconCircle icon="ellipsis-horizontal" onPress={onActions} />
-            </View>
+      <ScrollView
+        style={styles.detailScreen}
+        contentContainerStyle={[styles.detailScrollContent, miniPlayer ? styles.detailScrollWithMini : null]}
+        showsVerticalScrollIndicator={false}
+        scrollEventThrottle={16}
+        onScroll={({ nativeEvent }) => {
+          const { layoutMeasurement, contentOffset, contentSize } = nativeEvent;
+          if (layoutMeasurement.height + contentOffset.y >= contentSize.height - 280) onLoadMore();
+        }}
+      >
+        <View style={[styles.inlinePlayer, { paddingTop: insets.top }]}>
+          <View style={styles.inlineStage}>
+            {inlineVideo ? (
+              <ExpoVideo
+                ref={videoRef}
+                key={`${useProxy ? "proxy" : "direct"}-${video.id}`}
+                source={source}
+                style={StyleSheet.absoluteFill}
+                resizeMode={ResizeMode.CONTAIN}
+                shouldPlay
+                useNativeControls
+                onPlaybackStatusUpdate={onVideoStatus}
+                onError={onError}
+              />
+            ) : (
+              <ImageBackground source={{ uri: video.thumb || video.hero }} style={StyleSheet.absoluteFill} imageStyle={styles.inlinePoster}>
+                <View style={styles.inlineScrim} />
+                {playerError ? (
+                  <View style={styles.inlinePlayHit} pointerEvents="none">
+                    <Text style={styles.inlinePlayerStatus}>{playerError}</Text>
+                  </View>
+                ) : videoMode && resolving ? null : (
+                  <Pressable style={styles.inlinePlayHit} onPress={onPlay}>
+                    <View style={styles.heroPlayGradient}>
+                      <Ionicons name="play" size={22} color="#171209" />
+                    </View>
+                  </Pressable>
+                )}
+                {!(videoMode && resolving) && !playerError ? <DurationBadge duration={video.duration} /> : null}
+              </ImageBackground>
+            )}
+            {showLoading ? (
+              <View style={styles.inlinePlayHit} pointerEvents="none">
+                <View style={styles.heroPlayGradient}>
+                  <Ionicons name="hourglass-outline" size={22} color="#171209" />
+                </View>
+                <Text style={styles.inlinePlayerStatus}>Loading video...</Text>
+              </View>
+            ) : null}
+            {inlineVideo && !overlayVisible ? (
+              <Pressable style={styles.inlineTapCatch} onPress={revealOverlay} />
+            ) : null}
+            {(!inlineVideo || overlayVisible) ? (
+              <View style={styles.inlineChrome}>
+                <IconButton icon="chevron-back" onPress={onBack} />
+                <IconButton icon="scan-outline" onPress={onFullscreen} />
+              </View>
+            ) : null}
           </View>
-          <Pressable style={styles.heroPlay} onPress={onPlay}>
-            <LinearGradient colors={["#F472B6", theme.primary]} style={styles.heroPlayGradient}>
-              <Ionicons name="play" size={34} color="#fff" />
-            </LinearGradient>
-          </Pressable>
-          <DurationBadge duration={video.duration} />
-        </ImageBackground>
+        </View>
         <View style={styles.detailBody}>
-          {loading && <InlineStatus icon="sync-outline" text="Loading full yt-dlp metadata..." />}
-          <Text style={styles.detailTitle}>{video.title}</Text>
+          {loading && <InlineStatus icon="sync-outline" text="Loading video details..." />}
+          {videoMode && resolving && <InlineStatus icon="sync-outline" text="Loading video..." />}
+          {playerError ? <InlineStatus icon="alert-circle-outline" text={playerError} /> : null}
+          {audioError ? <InlineStatus icon="alert-circle-outline" text={audioError} /> : null}
+          {downloadNotice ? <InlineStatus icon="download-outline" text="Download coming next" /> : null}
+          <Text numberOfLines={3} style={styles.detailTitle}>{video.title}</Text>
           <View style={styles.channelRow}>
             <Image source={{ uri: video.avatar }} style={styles.avatar} />
             <View style={styles.channelCopy}>
               <Text style={styles.channelName}>{video.channel} <Text style={styles.verified}>●</Text></Text>
-              <Text style={styles.videoMeta}>{video.views} · {video.age}</Text>
+              <Text style={styles.videoMeta}>{publicMeta(video.views, video.duration, video.age)}</Text>
             </View>
-          </View>
-          <View style={styles.primaryActions}>
-            <Pressable style={styles.playButton} onPress={onPlay}>
-              <Ionicons name="play" size={18} color="#fff" />
-              <Text style={styles.playButtonText}>Play</Text>
-            </Pressable>
-            <Pressable style={styles.downloadButton} onPress={() => onDownload("Video - 1080p (MP4)")}>
-              <Ionicons name="download-outline" size={18} color="#fff" />
-              <Text style={styles.downloadButtonText}>Download</Text>
-            </Pressable>
-            <IconCircle icon="ellipsis-horizontal" onPress={onActions} />
           </View>
           <View style={styles.secondaryActions}>
             <RoundAction icon={isFavorite ? "heart" : "heart-outline"} label="Like" active={isFavorite} onPress={onFavorite} />
             <RoundAction icon="share-social-outline" label="Share" />
             <RoundAction icon="musical-notes-outline" label="Audio" onPress={onAudio} />
+            <RoundAction icon="download-outline" label="Download" onPress={() => setShowFormats(true)} />
+            <RoundAction icon="ellipsis-horizontal" label="More" onPress={onActions} />
           </View>
-          <Text style={styles.screenTitleSmall}>Available formats</Text>
-          {video.formats?.length ? (
-            <Text style={styles.formatHint}>{video.formats.length} backend formats detected. Downloads stay mocked until the download service is ready.</Text>
+          <Text style={styles.screenTitleSmall}>Up next</Text>
+          {upNextLoading ? <InlineStatus icon="sync-outline" text="Loading suggestions..." /> : null}
+          <View style={styles.upNextList}>
+            {(upNext.length ? upNext : fallbackVideosFor(video.category || "trending").filter((item) => item.id !== video.id)).map((item) => (
+              <MediaRow key={`upnext-${item.id}`} item={item} onPress={() => onOpenSuggestion(item)} />
+            ))}
+          </View>
+          {upNextLoadingMore ? <InlineStatus icon="sync-outline" text="Loading more..." /> : null}
+          {!upNextLoading && !upNextLoadingMore && !upNextHasMore && upNext.length > 0 ? (
+            <Text style={styles.upNextEnd}>No more suggestions</Text>
           ) : null}
-          <FormatRow icon="videocam-outline" label="Video - 1080p (MP4)" size="1.2 GB" onPress={() => onDownload("Video - 1080p (MP4)")} />
-          <FormatRow icon="speedometer-outline" label="Video - 720p (MP4)" size="856 MB" onPress={() => onDownload("Video - 720p (MP4)")} />
-          <FormatRow icon="musical-notes-outline" label="Audio - MP3 (320kbps)" size="320 MB" onPress={() => onDownload("Audio - MP3 (320kbps)")} />
         </View>
       </ScrollView>
+      {miniPlayer ? (
+        <MiniPlayerBar
+          title={miniPlayer.title}
+          channel={miniPlayer.channel}
+          thumb={miniPlayer.thumb}
+          progress={miniProgress}
+          playing={miniPlaying}
+          bottom={12}
+          onPress={() => undefined}
+          onPlayPress={onToggleMiniAudio}
+        />
+      ) : null}
+      <Modal visible={showFormats} transparent animationType="slide" onRequestClose={() => setShowFormats(false)}>
+        <Pressable style={styles.sheetBackdrop} onPress={() => setShowFormats(false)}>
+          <Pressable style={styles.formatSheet} onPress={() => undefined}>
+            <View style={styles.sheetHandle} />
+            <Text style={styles.sheetTitle}>Download</Text>
+            <Text style={styles.sheetCopy}>Choose a format. File downloads come in the next phase.</Text>
+            {formats.map((format) => (
+              <Pressable
+                key={format.formatId}
+                style={styles.sheetRow}
+                onPress={() => {
+                  setShowFormats(false);
+                  setDownloadNotice(true);
+                }}
+              >
+                <View style={styles.formatIcon}>
+                  <Ionicons name={format.type === "audio" ? "musical-notes-outline" : "videocam-outline"} size={18} color="#fff" />
+                </View>
+                <View style={styles.resultCopy}>
+                  <Text style={styles.resultTitle}>{downloadRowTitle(format)}</Text>
+                  <Text style={styles.videoMeta}>{downloadRowMeta(format)}</Text>
+                </View>
+                <Text style={styles.formatSoon}>Coming next</Text>
+              </Pressable>
+            ))}
+            <Pressable style={styles.sheetClose} onPress={() => setShowFormats(false)}>
+              <Text style={styles.sheetCloseText}>Close</Text>
+            </Pressable>
+          </Pressable>
+        </Pressable>
+      </Modal>
     </SafeAreaView>
   );
 }
 
-function VideoPlayerScreen({ video, onBack, onAudio }: { video: Video; onBack: () => void; onAudio: () => void }) {
+function VideoPlayerScreen({
+  video,
+  videoRef,
+  onBack,
+  onAudio
+}: {
+  video: Video;
+  videoRef: React.RefObject<ExpoVideo>;
+  onBack: () => void;
+  onAudio: () => void;
+}) {
+  const hasStream = Boolean(video.streamUrl) && video.playbackKind === "video";
+  const { source, useProxy, streamError, buffering, onError, onStatus } = useInlineStream(video);
+
   return (
     <SafeAreaView style={styles.playerSafe} edges={["left", "right", "bottom"]}>
-      <ImageBackground source={{ uri: video.hero }} style={styles.fullPlayer}>
-        <LinearGradient colors={["rgba(7,8,12,0.18)", "rgba(7,8,12,0.08)", "rgba(7,8,12,0.95)"]} style={StyleSheet.absoluteFill} />
+      <View style={styles.fullPlayer}>
+        {hasStream && !streamError ? (
+          <ExpoVideo
+            ref={videoRef}
+            key={`${useProxy ? "proxy" : "direct"}-${video.id}`}
+            source={source}
+            style={StyleSheet.absoluteFill}
+            resizeMode={ResizeMode.CONTAIN}
+            shouldPlay
+            useNativeControls
+            onPlaybackStatusUpdate={onStatus}
+            onError={onError}
+          />
+        ) : null}
+        {hasStream && !streamError && buffering ? (
+          <View style={styles.inlinePlayHit} pointerEvents="none">
+            <Text style={styles.inlinePlayerStatus}>Loading video...</Text>
+          </View>
+        ) : null}
+        {hasStream && streamError ? (
+          <View style={styles.playerError}>
+            <Text style={styles.playerErrorText}>{streamError}</Text>
+          </View>
+        ) : !hasStream ? (
+          <ImageBackground source={{ uri: video.hero }} style={StyleSheet.absoluteFill}>
+            <LinearGradient colors={["rgba(7,8,12,0.18)", "rgba(7,8,12,0.08)", "rgba(7,8,12,0.95)"]} style={StyleSheet.absoluteFill} />
+            <View style={styles.seekCluster}>
+              <RoundSeek label="-10" />
+              <Pressable style={styles.pauseButton}>
+                <Ionicons name="pause" size={34} color="#fff" />
+              </Pressable>
+              <RoundSeek label="+10" />
+            </View>
+          </ImageBackground>
+        ) : null}
         <View style={styles.floatingTop}>
           <IconCircle icon="chevron-back" onPress={onBack} />
           <View style={styles.headerActions}>
@@ -786,35 +1601,72 @@ function VideoPlayerScreen({ video, onBack, onAudio }: { video: Video; onBack: (
             <IconCircle icon="settings-outline" />
           </View>
         </View>
-        <View style={styles.seekCluster}>
-          <RoundSeek label="-10" />
-          <Pressable style={styles.pauseButton}>
-            <Ionicons name="pause" size={34} color="#fff" />
-          </Pressable>
-          <RoundSeek label="+10" />
-        </View>
         <View style={styles.playerBottom}>
-          <View style={styles.timeRow}>
-            <Text style={styles.timeText}>2:34</Text>
-            <Text style={styles.timeText}>12:42</Text>
-          </View>
-          <ProgressBar value={24} />
+          {!hasStream ? (
+            <>
+              <View style={styles.timeRow}>
+                <Text style={styles.timeText}>2:34</Text>
+                <Text style={styles.timeText}>12:42</Text>
+              </View>
+              <ProgressBar value={24} />
+            </>
+          ) : null}
           <Text style={styles.playerTitle}>{video.title}</Text>
           <Text style={styles.videoMeta}>{video.channel}</Text>
           <View style={styles.playerControls}>
             <ControlPill icon="lock-closed-outline" />
-            <ControlPill text="1.0x" />
-            <ControlPill text="1080p" />
+            <ControlPill text={video.playbackKind === "audio" ? "Audio" : "1.0x"} />
+            <ControlPill text={hasStream ? "Live stream" : "1080p"} />
             <ControlPill icon="albums-outline" />
             <ControlPill icon="musical-notes-outline" onPress={onAudio} />
           </View>
         </View>
-      </ImageBackground>
+      </View>
     </SafeAreaView>
   );
 }
 
 function AudioPlayerScreen({ video, onBack, onDetails }: { video: Video; onBack: () => void; onDetails: () => void }) {
+  const [streamError, setStreamError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!video.streamUrl) return;
+    let sound: Audio.Sound | undefined;
+    let cancelled = false;
+    setStreamError(null);
+
+    const play = (uri: string, headers?: Record<string, string>) =>
+      Audio.Sound.createAsync({ uri, headers }, { shouldPlay: true });
+
+    play(video.streamUrl, video.streamHeaders)
+      .then(({ sound: next }) => {
+        if (cancelled) {
+          next.unloadAsync();
+          return;
+        }
+        sound = next;
+      })
+      .catch(() => {
+        if (cancelled) return;
+        play(getStreamProxyUrl(video.id))
+          .then(({ sound: next }) => {
+            if (cancelled) {
+              next.unloadAsync();
+              return;
+            }
+            sound = next;
+          })
+          .catch(() => {
+            if (!cancelled) setStreamError(PLAYBACK_FAIL_TEXT);
+          });
+      });
+
+    return () => {
+      cancelled = true;
+      sound?.unloadAsync();
+    };
+  }, [video.id, video.streamUrl, video.streamHeaders]);
+
   return (
     <SafeAreaView style={styles.safe} edges={["left", "right", "bottom"]}>
       <ImageBackground source={{ uri: video.hero }} blurRadius={30} style={styles.audioScreen}>
@@ -826,6 +1678,7 @@ function AudioPlayerScreen({ video, onBack, onDetails }: { video: Video; onBack:
         <Image source={{ uri: video.thumb }} style={styles.albumArt} />
         <Text style={styles.audioTitle}>{video.title}</Text>
         <Text style={styles.audioArtist}>{video.channel}</Text>
+        {streamError ? <Text style={styles.playerErrorText}>{streamError}</Text> : null}
         <View style={styles.audioProgress}>
           <ProgressBar value={54} />
           <View style={styles.timeRow}>
@@ -1066,7 +1919,7 @@ function ResultRow({ video, onOpen, onPlay }: { video: Video; onOpen: (video: Vi
       <View style={styles.resultCopy}>
         <Text numberOfLines={2} style={styles.resultTitle}>{video.title}</Text>
         <Text numberOfLines={1} style={styles.videoMeta}>{video.channel}</Text>
-        <Text numberOfLines={1} style={styles.videoMeta}>{video.views} · {video.age}</Text>
+        <Text numberOfLines={1} style={styles.videoMeta}>{publicMeta(video.views, video.age)}</Text>
       </View>
       <Pressable onPress={() => onPlay(video)} style={styles.inlineIcon}>
         <Ionicons name="play" size={18} color="#fff" />
@@ -1323,134 +2176,86 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: theme.bg
   },
-  homeNightjarContent: {
-    paddingBottom: 172
-  },
-  nightHero: {
-    height: 470,
-    backgroundColor: theme.bg,
-    overflow: "hidden"
-  },
-  nightHeroImage: {
-    ...StyleSheet.absoluteFillObject,
-    width: "100%",
-    height: "100%"
-  },
-  nightHeroActions: {
-    position: "absolute",
-    right: 18,
-    top: 92,
-    alignItems: "center"
-  },
-  nightFloatingButton: {
-    width: 56,
-    height: 56,
-    borderRadius: 28,
-    alignItems: "center",
-    justifyContent: "center",
-    backgroundColor: "rgba(14,13,11,0.54)",
-    borderWidth: 1,
-    borderColor: "rgba(255,255,255,0.16)"
-  },
-  nightSettingsButton: {
-    marginTop: -5,
-    backgroundColor: "rgba(255,255,255,0.18)"
-  },
-  nightHeroCopy: {
-    position: "absolute",
-    left: 18,
-    right: 18,
-    bottom: 34
-  },
-  nightHeroTitle: {
-    color: theme.text,
-    fontSize: 34,
-    lineHeight: 40,
-    fontWeight: "900",
-    marginTop: 12
-  },
-  nightHeroMeta: {
-    color: "rgba(255,255,255,0.78)",
-    fontSize: 18,
-    fontWeight: "600",
-    marginTop: 12
-  },
-  heroDots: {
-    flexDirection: "row",
-    justifyContent: "center",
-    gap: 8,
-    marginTop: 26
-  },
-  heroDot: {
-    width: 9,
-    height: 9,
-    borderRadius: 5,
-    backgroundColor: "rgba(255,255,255,0.22)"
-  },
-  heroDotActive: {
-    backgroundColor: theme.primary2
-  },
-  nightFilters: {
+  homeHeader: {
     paddingHorizontal: 18,
-    paddingTop: 12,
-    paddingBottom: 16,
-    gap: 10
-  },
-  nightFilter: {
-    height: 44,
-    borderRadius: 22,
-    paddingHorizontal: 17,
+    paddingBottom: 14,
+    flexDirection: "row",
     alignItems: "center",
-    justifyContent: "center",
-    backgroundColor: "rgba(255,255,255,0.07)"
+    justifyContent: "space-between"
   },
-  nightFilterActive: {
-    backgroundColor: theme.primary2
+  homeHeaderCopy: {
+    flex: 1,
+    minWidth: 0,
+    paddingRight: 12,
+    justifyContent: "center"
   },
-  nightFilterText: {
-    color: theme.muted,
-    fontSize: 15,
+  homeBrand: {
+    color: theme.text,
+    fontSize: 22,
+    letterSpacing: 3,
     fontWeight: "800"
   },
-  nightFilterTextActive: {
-    color: "#171209"
+  homeSubtitle: {
+    color: theme.muted,
+    fontSize: 13,
+    marginTop: 3
+  },
+  homeHeaderActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8
+  },
+  homeNightjarContent: {
+    paddingBottom: 24
+  },
+  nightFilters: {
+    paddingHorizontal: 16,
+    paddingTop: 6,
+    paddingBottom: 8,
+    gap: 8
+  },
+  homeScrollEnd: {
+    height: 168
   },
   nightFeed: {
-    paddingHorizontal: 18,
-    gap: 10
+    paddingHorizontal: 16,
+    gap: 8
+  },
+  searchResults: {
+    gap: 8
   },
   contentPill: {
     alignSelf: "flex-start",
-    minHeight: 30,
-    borderRadius: 15,
-    paddingHorizontal: 12,
+    minHeight: 24,
+    borderRadius: 12,
+    paddingHorizontal: 9,
     flexDirection: "row",
     alignItems: "center",
-    gap: 7,
+    gap: 5,
     backgroundColor: "rgba(0,0,0,0.56)",
     borderWidth: 1,
     borderColor: "rgba(227,174,61,0.24)"
   },
   contentPillText: {
     color: theme.primary2,
-    fontSize: 13,
+    fontSize: 11,
     fontWeight: "800"
   },
   homeListItem: {
-    minHeight: 94,
-    borderRadius: 16,
-    padding: 10,
+    minHeight: 76,
+    borderRadius: 14,
+    padding: 8,
     flexDirection: "row",
     alignItems: "center",
-    gap: 14,
+    gap: 10,
     backgroundColor: "rgba(255,255,255,0.065)",
     borderWidth: 1,
     borderColor: "rgba(255,255,255,0.055)"
   },
   homeListThumb: {
-    width: 106,
-    height: 64,
-    borderRadius: 12,
+    width: 88,
+    height: 52,
+    borderRadius: 10,
     backgroundColor: theme.card
   },
   homeListCopy: {
@@ -1459,15 +2264,15 @@ const styles = StyleSheet.create({
   },
   homeListTitle: {
     color: theme.text,
-    fontSize: 17,
-    lineHeight: 21,
-    fontWeight: "900",
-    marginTop: 8
+    fontSize: 14,
+    lineHeight: 18,
+    fontWeight: "800",
+    marginTop: 5
   },
   homeListMeta: {
     color: theme.muted,
-    fontSize: 14,
-    marginTop: 6
+    fontSize: 12,
+    marginTop: 4
   },
   homeStatus: {
     marginHorizontal: 18,
@@ -1554,14 +2359,14 @@ const styles = StyleSheet.create({
     gap: 10
   },
   iconCircle: {
-    width: 42,
-    height: 42,
-    borderRadius: 21,
+    width: 44,
+    height: 44,
+    borderRadius: 22,
     alignItems: "center",
     justifyContent: "center",
-    backgroundColor: "rgba(255,255,255,0.1)",
+    backgroundColor: theme.elevated,
     borderWidth: 1,
-    borderColor: theme.line
+    borderColor: theme.border
   },
   greeting: {
     color: theme.text,
@@ -1575,15 +2380,15 @@ const styles = StyleSheet.create({
   },
   searchPill: {
     marginTop: 18,
-    height: 52,
-    borderRadius: 26,
-    paddingHorizontal: 16,
+    height: 44,
+    borderRadius: theme.radiusPill,
+    paddingHorizontal: 14,
     flexDirection: "row",
     alignItems: "center",
-    gap: 10,
-    backgroundColor: "rgba(255,255,255,0.12)",
+    gap: 8,
+    backgroundColor: theme.surface,
     borderWidth: 1,
-    borderColor: theme.line
+    borderColor: theme.border
   },
   searchPlaceholder: {
     color: theme.text,
@@ -1676,6 +2481,7 @@ const styles = StyleSheet.create({
     position: "absolute",
     right: 10,
     bottom: 10,
+    zIndex: 2,
     borderRadius: 10,
     paddingHorizontal: 8,
     paddingVertical: 4,
@@ -1739,7 +2545,7 @@ const styles = StyleSheet.create({
   searchHeader: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 12,
+    gap: 10,
     marginBottom: 14
   },
   backCircle: {
@@ -1845,10 +2651,145 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: theme.bg
   },
-  detailHero: {
-    height: 292,
+  detailScrollContent: {
+    paddingBottom: 28
+  },
+  detailScrollWithMini: {
+    paddingBottom: 108
+  },
+  inlinePlayer: {
+    backgroundColor: "#000"
+  },
+  inlineStage: {
+    width: "100%",
+    aspectRatio: 16 / 9,
+    backgroundColor: "#000",
+    overflow: "hidden",
+    justifyContent: "center"
+  },
+  inlinePoster: {
+    resizeMode: "cover"
+  },
+  inlineScrim: {
+    ...StyleSheet.absoluteFillObject,
+    backgroundColor: "rgba(5,5,6,0.28)"
+  },
+  inlinePlayHit: {
+    position: "absolute",
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    alignItems: "center",
     justifyContent: "center",
-    overflow: "hidden"
+    paddingHorizontal: 28,
+    gap: 12,
+    zIndex: 1
+  },
+  inlineCenter: {
+    flex: 1,
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 28,
+    gap: 12
+  },
+  inlinePlayerStatus: {
+    color: theme.text,
+    fontSize: 14,
+    fontWeight: "600",
+    textAlign: "center"
+  },
+  inlineChrome: {
+    position: "absolute",
+    top: 10,
+    left: 10,
+    right: 10,
+    zIndex: 4,
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center"
+  },
+  inlineTapCatch: {
+    ...StyleSheet.absoluteFillObject,
+    zIndex: 3
+  },
+  upNextList: {
+    gap: 10,
+    marginTop: 8
+  },
+  formatSheet: {
+    backgroundColor: theme.surface,
+    borderTopLeftRadius: 22,
+    borderTopRightRadius: 22,
+    paddingHorizontal: 18,
+    paddingTop: 10,
+    paddingBottom: 28
+  },
+  sheetTitle: {
+    color: theme.text,
+    fontSize: 20,
+    fontWeight: "800"
+  },
+  sheetCopy: {
+    color: theme.muted,
+    fontSize: 13,
+    marginTop: 6,
+    marginBottom: 16
+  },
+  sheetRow: {
+    minHeight: 64,
+    borderRadius: 16,
+    paddingHorizontal: 12,
+    marginBottom: 8,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 12,
+    backgroundColor: theme.card,
+    borderWidth: 1,
+    borderColor: theme.border
+  },
+  sheetClose: {
+    height: 46,
+    borderRadius: 23,
+    alignItems: "center",
+    justifyContent: "center",
+    marginTop: 8,
+    backgroundColor: "rgba(255,255,255,0.08)"
+  },
+  sheetCloseText: {
+    color: theme.text,
+    fontSize: 15,
+    fontWeight: "700"
+  },
+  formatSoon: {
+    color: theme.muted,
+    fontSize: 12,
+    fontWeight: "600"
+  },
+  detailHeroWrap: {
+    paddingHorizontal: 16,
+    paddingTop: 12
+  },
+  detailHero: {
+    width: "100%",
+    aspectRatio: 16 / 9,
+    justifyContent: "center",
+    overflow: "hidden",
+    borderRadius: theme.radiusHero,
+    backgroundColor: theme.card
+  },
+  detailHeroImage: {
+    borderRadius: theme.radiusHero
+  },
+  detailHeroTop: {
+    position: "absolute",
+    top: 12,
+    left: 12,
+    right: 12,
+    zIndex: 2,
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center"
   },
   floatingTop: {
     position: "absolute",
@@ -1864,21 +2805,28 @@ const styles = StyleSheet.create({
     alignSelf: "center"
   },
   heroPlayGradient: {
-    width: 76,
-    height: 76,
-    borderRadius: 38,
+    width: 56,
+    height: 56,
+    borderRadius: 28,
     alignItems: "center",
-    justifyContent: "center"
+    justifyContent: "center",
+    backgroundColor: theme.primary
   },
   detailBody: {
-    padding: 20,
-    paddingBottom: 120
+    padding: 18,
+    paddingBottom: 168
+  },
+  upNextEnd: {
+    color: theme.muted,
+    fontSize: 12,
+    textAlign: "center",
+    marginTop: 8
   },
   detailTitle: {
     color: theme.text,
-    fontSize: 23,
-    lineHeight: 29,
-    fontWeight: "900"
+    fontSize: 22,
+    lineHeight: 28,
+    fontWeight: "700"
   },
   channelRow: {
     flexDirection: "row",
@@ -1911,8 +2859,8 @@ const styles = StyleSheet.create({
   },
   playButton: {
     flex: 1,
-    height: 54,
-    borderRadius: 27,
+    height: 46,
+    borderRadius: 23,
     flexDirection: "row",
     gap: 8,
     alignItems: "center",
@@ -1926,8 +2874,8 @@ const styles = StyleSheet.create({
   },
   downloadButton: {
     flex: 1,
-    height: 54,
-    borderRadius: 27,
+    height: 46,
+    borderRadius: 23,
     flexDirection: "row",
     gap: 8,
     alignItems: "center",
@@ -2007,7 +2955,19 @@ const styles = StyleSheet.create({
   },
   fullPlayer: {
     flex: 1,
-    justifyContent: "center"
+    justifyContent: "center",
+    backgroundColor: "#000"
+  },
+  playerError: {
+    ...StyleSheet.absoluteFillObject,
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 28
+  },
+  playerErrorText: {
+    color: "#fff",
+    fontSize: 15,
+    textAlign: "center"
   },
   seekCluster: {
     flexDirection: "row",
@@ -2059,7 +3019,7 @@ const styles = StyleSheet.create({
     marginVertical: 9
   },
   progressSlim: {
-    height: 4,
+    height: 2,
     marginVertical: 6
   },
   progressFill: {
@@ -2345,24 +3305,24 @@ const styles = StyleSheet.create({
     left: 0,
     right: 0,
     bottom: 0,
-    height: 74,
-    paddingHorizontal: 14,
-    paddingTop: 10,
+    height: 62,
+    paddingHorizontal: 10,
+    paddingTop: 8,
     flexDirection: "row",
     justifyContent: "space-between",
-    backgroundColor: "rgba(14,13,11,0.97)",
+    backgroundColor: theme.bg,
     borderTopWidth: 1,
-    borderTopColor: theme.line
+    borderTopColor: theme.border
   },
   tabButton: {
     flex: 1,
     alignItems: "center",
-    gap: 4
+    gap: 3
   },
   tabLabel: {
-    color: theme.muted,
-    fontSize: 10,
-    fontWeight: "700"
+    color: theme.textMuted,
+    fontSize: 9,
+    fontWeight: "600"
   },
   tabLabelActive: {
     color: theme.primary2
@@ -2374,7 +3334,7 @@ const styles = StyleSheet.create({
     bottom: 82
   },
   miniPlayer: {
-    height: 62,
+    height: 56,
     borderRadius: 18,
     padding: 9,
     overflow: "hidden",

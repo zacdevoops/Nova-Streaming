@@ -1,0 +1,20 @@
+export const theme = {
+  bg: "#050506",
+  surface: "#111113",
+  card: "#18181B",
+  elevated: "#202024",
+  border: "rgba(255,255,255,0.07)",
+  primary: "#D7B45A",
+  primary2: "#F1D47A",
+  goldSoft: "#F1D47A",
+  accent: "#06B6D4",
+  text: "#F5F3EA",
+  muted: "#A6A19A",
+  textMuted: "#6F6A63",
+  line: "rgba(255,255,255,0.07)",
+  mini: "#151517",
+  radiusHero: 24,
+  radiusCard: 18,
+  radiusPill: 999,
+  radiusMini: 20
+};
