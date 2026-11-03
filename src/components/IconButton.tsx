@@ -1,7 +1,6 @@
 import { Ionicons } from "@expo/vector-icons";
 import React from "react";
-import { Pressable, StyleSheet } from "react-native";
-import { theme } from "../theme";
+import { GlassIconButton } from "./GlassIconButton";
 
 type IconButtonProps = {
   icon: keyof typeof Ionicons.glyphMap;
@@ -10,25 +9,5 @@ type IconButtonProps = {
 };
 
 export function IconButton({ icon, onPress, size = 44 }: IconButtonProps) {
-  return (
-    <Pressable
-      onPress={onPress}
-      style={({ pressed }) => [
-        styles.button,
-        { width: size, height: size, borderRadius: size / 2, opacity: pressed ? 0.72 : 1 }
-      ]}
-    >
-      <Ionicons name={icon} size={18} color={theme.text} />
-    </Pressable>
-  );
+  return <GlassIconButton icon={icon} onPress={onPress} size={size} />;
 }
-
-const styles = StyleSheet.create({
-  button: {
-    alignItems: "center",
-    justifyContent: "center",
-    backgroundColor: theme.elevated,
-    borderWidth: 1,
-    borderColor: theme.border
-  }
-});

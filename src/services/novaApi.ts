@@ -13,6 +13,7 @@ export type NovaApiItem = {
   description?: string;
   thumbnails?: string[];
   formats?: NovaApiFormat[];
+  downloadsAllowed?: boolean;
 };
 
 export type NovaDownloadQuality = "4K" | "1440p" | "1080p" | "720p" | "480p" | "360p" | "MP3" | "M4A";
@@ -150,6 +151,11 @@ export function getAudioPlayback(id: string) {
 export function getStreamProxyUrl(id: string, options?: { mode?: "video" | "audio" }) {
   const suffix = options?.mode === "audio" ? "?mode=audio" : "";
   return `${API_URL}/api/stream/${encodeURIComponent(id)}${suffix}`;
+}
+
+export function getDownloadUrl(id: string, formatId: string) {
+  const params = new URLSearchParams({ formatId });
+  return `${API_URL}/api/download/${encodeURIComponent(id)}?${params.toString()}`;
 }
 
 export async function checkHealth() {

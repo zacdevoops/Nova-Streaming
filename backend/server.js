@@ -5,6 +5,8 @@ const path = require("node:path");
 const { Readable } = require("node:stream");
 const express = require("express");
 const cors = require("cors");
+const helmet = require("helmet");
+const { rateLimit } = require("express-rate-limit");
 
 function loadEnvFile() {
   const envPath = path.join(__dirname, "..", ".env");
@@ -38,10 +40,49 @@ const PORT = readPositiveIntegerEnv("PORT", 8787);
 const REGION = process.env.NOVA_REGION || "MA";
 const YTDLP_TIMEOUT_MS = readPositiveIntegerEnv("YTDLP_TIMEOUT_MS", 18000);
 const RESULT_LIMIT = readPositiveIntegerEnv("NOVA_RESULT_LIMIT", 24);
+const DOWNLOAD_ALLOWLIST = new Set(
+  String(process.env.NOVA_DOWNLOAD_ALLOWLIST || "")
+    .split(",")
+    .map((id) => id.trim())
+    .filter((id) => /^[A-Za-z0-9_-]{11}$/.test(id))
+);
+
+function downloadsAllowed(id) {
+  return DOWNLOAD_ALLOWLIST.has(id);
+}
+
+function errorDetail(error) {
+  return process.env.NODE_ENV === "production" ? undefined : error.message;
+}
 
 const app = express();
-app.use(cors());
-app.use(express.json());
+app.set("trust proxy", 1);
+const allowedOrigins = new Set(
+  String(process.env.NOVA_ALLOWED_ORIGINS || "http://localhost:8081,http://localhost:19006")
+    .split(",")
+    .map((origin) => origin.trim())
+    .filter(Boolean)
+);
+app.use(cors({
+  origin(origin, callback) {
+    callback(null, !origin || allowedOrigins.has(origin));
+  }
+}));
+app.use(helmet());
+app.use(express.json({ limit: "32kb" }));
+app.use("/api", rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 180,
+  standardHeaders: "draft-8",
+  legacyHeaders: false
+}));
+const extractorRateLimit = rateLimit({
+  windowMs: 60 * 1000,
+  limit: 12,
+  standardHeaders: "draft-8",
+  legacyHeaders: false,
+  message: { ok: false, error: "Too many metadata requests. Try again shortly." }
+});
 
 const categoryQueries = {
   all: "youtube trending",
@@ -158,28 +199,32 @@ app.get("/health", async (_request, response) => {
 
     response.json({ ok: true, backend: "nova-yt-dlp", ytDlp: version, region: REGION });
   } catch (error) {
-    response.status(503).json({ ok: false, error: "yt-dlp unavailable", detail: error.message });
+    response.status(503).json({ ok: false, error: "yt-dlp unavailable", detail: errorDetail(error) });
   }
 });
 
-app.get("/api/trending", async (request, response) => {
+app.get("/api/trending", extractorRateLimit, async (request, response) => {
   const rawCategory = String(request.query.category || "trending").toLowerCase();
   const category = categoryQueries[rawCategory] ? rawCategory : "trending";
   const region = String(request.query.region || REGION).toUpperCase();
+  if (!/^[A-Z]{2}$/.test(region)) {
+    response.status(400).json({ ok: false, error: "Region must be a two-letter country code" });
+    return;
+  }
   const query = `${categoryQueries[category]} ${region}`;
 
   try {
     const items = await fetchSearch(query, category === "all" ? "trending" : category);
     response.json({ ok: true, category, region, items });
   } catch (error) {
-    response.status(502).json({ ok: false, category, region, error: "Unable to fetch trending metadata", detail: error.message });
+    response.status(502).json({ ok: false, category, region, error: "Unable to fetch trending metadata", detail: errorDetail(error) });
   }
 });
 
-app.get("/api/search", async (request, response) => {
+app.get("/api/search", extractorRateLimit, async (request, response) => {
   const query = String(request.query.q || "").trim();
-  if (!query) {
-    response.status(400).json({ ok: false, error: "Missing search query" });
+  if (!query || query.length > 200 || /[\u0000-\u001f]/.test(query)) {
+    response.status(400).json({ ok: false, error: "Search query must contain 1 to 200 printable characters" });
     return;
   }
 
@@ -187,18 +232,18 @@ app.get("/api/search", async (request, response) => {
     const items = await fetchSearch(query, "trending");
     response.json({ ok: true, query, items });
   } catch (error) {
-    response.status(502).json({ ok: false, query, error: "Unable to fetch search metadata", detail: error.message });
+    response.status(502).json({ ok: false, query, error: "Unable to fetch search metadata", detail: errorDetail(error) });
   }
 });
 
-app.get("/api/video/:id", async (request, response) => {
-  const id = String(request.params.id || "").trim();
+app.get("/api/video/:id", extractorRateLimit, async (request, response) => {
+  const id = youtubeVideoId(String(request.params.id || "").trim());
   if (!id) {
-    response.status(400).json({ ok: false, error: "Missing video id" });
+    response.status(400).json({ ok: false, error: "A valid YouTube video id or URL is required" });
     return;
   }
 
-  const url = id.startsWith("http") ? id : `https://www.youtube.com/watch?v=${encodeURIComponent(id)}`;
+  const url = watchUrlFromId(id);
 
   try {
     const detail = await runYtDlp([...YT_PLAYER_DUMP_ARGS, url], 22000);
@@ -208,11 +253,87 @@ app.get("/api/video/:id", async (request, response) => {
         ...normalizeItem(detail, "trending"),
         description: detail.description || "",
         thumbnails: Array.isArray(detail.thumbnails) ? detail.thumbnails.map((thumb) => thumb.url).filter(Boolean) : [],
-        formats: listDownloadFormats(detail)
+        formats: downloadsAllowed(id)
+          ? listDownloadFormats(detail).filter((format) => !format.requiresMerge && ["mp4", "m4a"].includes(format.ext))
+          : [],
+        downloadsAllowed: downloadsAllowed(id)
       }
     });
   } catch (error) {
-    response.status(502).json({ ok: false, id, error: "Unable to fetch video metadata", detail: error.message });
+    response.status(502).json({ ok: false, id, error: "Unable to fetch video metadata", detail: errorDetail(error) });
+  }
+});
+
+app.get("/api/download/:id", async (request, response) => {
+  const id = youtubeVideoId(String(request.params.id || "").trim());
+  const formatId = String(request.query.formatId || "").trim();
+  if (!id || !/^[A-Za-z0-9._-]{1,32}$/.test(formatId)) {
+    response.status(400).json({ ok: false, error: "A valid video id and format id are required" });
+    return;
+  }
+  if (!downloadsAllowed(id)) {
+    response.status(403).json({ ok: false, error: "Downloads are disabled for this item. Only explicitly licensed items can be enabled." });
+    return;
+  }
+
+  const abort = new AbortController();
+  const onResponseClose = () => {
+    if (!response.writableEnded) abort.abort();
+  };
+  response.on("close", onResponseClose);
+
+  try {
+    const detail = await runYtDlp([...YT_PLAYER_DUMP_ARGS, watchUrlFromId(id)], 22000);
+    const selected = (Array.isArray(detail.formats) ? detail.formats : [])
+      .find((format) => String(format.format_id || "") === formatId);
+    if (!selected || !selected.url || selected.protocol === "m3u8_native" || selected.protocol === "mhtml") {
+      response.status(404).json({ ok: false, error: "The selected format is not directly downloadable" });
+      return;
+    }
+
+    const hasVideo = hasCodec(selected, "vcodec");
+    const hasAudio = hasCodec(selected, "acodec");
+    const ext = String(selected.ext || "").toLowerCase();
+    if ((!hasAudio && !hasVideo) || (hasVideo && !hasAudio) || !["mp4", "m4a"].includes(ext)) {
+      response.status(422).json({ ok: false, error: "This format needs a merge or conversion and is not offered for download" });
+      return;
+    }
+
+    const upstreamUrl = new URL(selected.url);
+    if (upstreamUrl.protocol !== "https:" || !/(^|\.)googlevideo\.com$/.test(upstreamUrl.hostname)) {
+      response.status(502).json({ ok: false, error: "The media host is not allowed" });
+      return;
+    }
+
+    const headers = normalizeStreamHeaders(selected.http_headers || detail.http_headers);
+    if (request.headers.range) headers.Range = request.headers.range;
+    const upstream = await fetch(upstreamUrl, { headers, redirect: "follow", signal: abort.signal });
+    if (!upstream.ok && upstream.status !== 206) {
+      response.status(upstream.status === 403 ? 502 : upstream.status).json({ ok: false, error: "Upstream download failed" });
+      return;
+    }
+
+    response.status(upstream.status);
+    response.setHeader("Content-Type", ext === "m4a" ? "audio/mp4" : "video/mp4");
+    response.setHeader("Content-Disposition", `attachment; filename="${id}.${ext}"`);
+    response.setHeader("Accept-Ranges", upstream.headers.get("accept-ranges") || "bytes");
+    for (const header of ["content-length", "content-range"]) {
+      const value = upstream.headers.get(header);
+      if (value) response.setHeader(header, value);
+    }
+    response.setHeader("Cache-Control", "no-store");
+    if (!upstream.body) response.end();
+    else Readable.fromWeb(upstream.body).pipe(response);
+  } catch (error) {
+    if (!response.headersSent) {
+      response.status(isTimeoutError(error) ? 504 : 502).json({
+        ok: false,
+        error: "Unable to prepare this download",
+        detail: errorDetail(error)
+      });
+    }
+  } finally {
+    response.off("close", onResponseClose);
   }
 });
 
@@ -376,7 +497,28 @@ function isNotFoundError(error) {
 }
 
 function watchUrlFromId(id) {
-  return id.startsWith("http") ? id : `https://www.youtube.com/watch?v=${encodeURIComponent(id)}`;
+  const videoId = youtubeVideoId(id);
+  if (!videoId) throw new Error("Invalid YouTube video id");
+  return `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}`;
+}
+
+function youtubeVideoId(value) {
+  if (/^[A-Za-z0-9_-]{11}$/.test(value)) return value;
+  try {
+    const parsed = new URL(value);
+    const host = parsed.hostname.toLowerCase();
+    if (["youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"].includes(host)) {
+      const id = parsed.searchParams.get("v");
+      return id && /^[A-Za-z0-9_-]{11}$/.test(id) ? id : null;
+    }
+    if (["youtu.be", "www.youtu.be"].includes(host)) {
+      const id = parsed.pathname.split("/").filter(Boolean)[0];
+      return id && /^[A-Za-z0-9_-]{11}$/.test(id) ? id : null;
+    }
+  } catch {
+    return null;
+  }
+  return null;
 }
 
 function headerKey(headers, name) {
@@ -531,14 +673,14 @@ function sendPlaybackError(response, id, error) {
     return;
   }
   if (isTimeoutError(error)) {
-    response.status(504).json({ ok: false, id, error: "Playback resolve timed out", detail: error.message });
+    response.status(504).json({ ok: false, id, error: "Playback resolve timed out", detail: errorDetail(error) });
     return;
   }
   if (isNotFoundError(error)) {
-    response.status(404).json({ ok: false, id, error: "Video not found", detail: error.message });
+    response.status(404).json({ ok: false, id, error: "Video not found", detail: errorDetail(error) });
     return;
   }
-  response.status(502).json({ ok: false, id, error: "Unable to resolve playback", detail: error.message });
+  response.status(502).json({ ok: false, id, error: "Unable to resolve playback", detail: errorDetail(error) });
 }
 
 function buildPlaybackPayload(item, stream, formats) {
@@ -601,10 +743,10 @@ async function resolvePlayback(id, mode = "video") {
     : buildPlaybackPayload(item, videoStream, formats);
 }
 
-app.get("/api/playback/:id", async (request, response) => {
-  const id = String(request.params.id || "").trim();
+app.get("/api/playback/:id", extractorRateLimit, async (request, response) => {
+  const id = youtubeVideoId(String(request.params.id || "").trim());
   if (!id) {
-    response.status(400).json({ ok: false, error: "Missing video id" });
+    response.status(400).json({ ok: false, error: "A valid YouTube video id is required" });
     return;
   }
 
@@ -619,9 +761,9 @@ app.get("/api/playback/:id", async (request, response) => {
 });
 
 app.get("/api/stream/:id", async (request, response) => {
-  const id = String(request.params.id || "").trim();
+  const id = youtubeVideoId(String(request.params.id || "").trim());
   if (!id) {
-    response.status(400).json({ ok: false, error: "Missing video id" });
+    response.status(400).json({ ok: false, error: "A valid YouTube video id is required" });
     return;
   }
 
@@ -719,7 +861,7 @@ async function ensureSuggestionPool(id, channel, category, region, needed) {
   return entry;
 }
 
-app.get("/api/suggestions", async (request, response) => {
+app.get("/api/suggestions", extractorRateLimit, async (request, response) => {
   const id = String(request.query.id || "").trim();
   const channel = String(request.query.channel || "").trim();
   const rawCategory = String(request.query.category || "trending").toLowerCase();
@@ -744,10 +886,10 @@ app.get("/api/suggestions", async (request, response) => {
       items
     });
   } catch (error) {
-    response.status(502).json({ ok: false, error: "Unable to fetch suggestions", detail: error.message });
+    response.status(502).json({ ok: false, error: "Unable to fetch suggestions", detail: errorDetail(error) });
   }
 });
 
 app.listen(PORT, () => {
-  console.log(`NOVA yt-dlp backend running on http://localhost:${PORT}`);
+  console.log(`NOVA yt-dlp backend listening on port ${PORT}`);
 });

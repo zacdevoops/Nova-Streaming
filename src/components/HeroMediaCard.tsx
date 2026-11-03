@@ -1,9 +1,9 @@
-import { Ionicons } from "@expo/vector-icons";
 import { LinearGradient } from "expo-linear-gradient";
 import React from "react";
 import { Image, Pressable, StyleSheet, Text, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { theme } from "../theme";
+import { GlassIconButton } from "./GlassIconButton";
 
 export type HeroMediaItem = {
   id: string;
@@ -48,8 +48,8 @@ export function HeroMediaCard({
         style={StyleSheet.absoluteFill}
       />
       <View style={[styles.actions, { top: insets.top + 8 }]} pointerEvents="box-none">
-        <OverlayIcon icon="search" onPress={onSearch} />
-        <OverlayIcon icon="settings-outline" onPress={onSettings} />
+        <GlassIconButton icon="search" onPress={onSearch} accessibilityLabel="Search" />
+        <GlassIconButton icon="settings-outline" onPress={onSettings} accessibilityLabel="Settings" />
       </View>
       <View style={styles.copy} pointerEvents="box-none">
         <View style={styles.badge}>
@@ -69,14 +69,6 @@ export function HeroMediaCard({
           </View>
         ) : null}
       </View>
-    </Pressable>
-  );
-}
-
-function OverlayIcon({ icon, onPress }: { icon: keyof typeof Ionicons.glyphMap; onPress: () => void }) {
-  return (
-    <Pressable onPress={onPress} style={({ pressed }) => [styles.overlayButton, { opacity: pressed ? 0.75 : 1 }]}>
-      <Ionicons name={icon} size={18} color={theme.text} />
     </Pressable>
   );
 }
@@ -104,16 +96,6 @@ const styles = StyleSheet.create({
     zIndex: 2,
     alignItems: "center",
     gap: 10
-  },
-  overlayButton: {
-    width: 44,
-    height: 44,
-    borderRadius: 22,
-    alignItems: "center",
-    justifyContent: "center",
-    backgroundColor: "rgba(5,5,6,0.42)",
-    borderWidth: 1,
-    borderColor: "rgba(255,255,255,0.12)"
   },
   copy: {
     position: "absolute",

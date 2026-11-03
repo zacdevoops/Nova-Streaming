@@ -1,0 +1,41 @@
+name: NOVA internal store release
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: Build and submit to internal testing
+        required: true
+        type: choice
+        options: [all, ios, android]
+        default: all
+      api_url:
+        description: Public HTTPS base URL for the deployed NOVA backend
+        required: true
+        type: string
+
+jobs:
+  build-and-submit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.13.1
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - name: Validate release settings
+        env:
+          NOVA_API_URL: ${{ inputs.api_url }}
+        run: |
+          node -e 'const url = new URL(process.env.NOVA_API_URL); if (url.protocol !== "https:") process.exit(1);'
+      - name: Configure production API URL
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+          NOVA_API_URL: ${{ inputs.api_url }}
+        run: npx --yes eas-cli env:set production --name EXPO_PUBLIC_NOVA_API_URL --value "$NOVA_API_URL" --visibility plaintext --scope project --non-interactive
+      - name: Build and submit to test tracks
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+        run: npx --yes eas-cli build --platform "${{ inputs.platform }}" --profile production --environment production --auto-submit --non-interactive

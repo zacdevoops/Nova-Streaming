@@ -1,9 +1,9 @@
-import { Ionicons } from "@expo/vector-icons";
 import { BlurView } from "expo-blur";
 import { LinearGradient } from "expo-linear-gradient";
 import React from "react";
 import { DimensionValue, Image, Pressable, StyleSheet, Text, View } from "react-native";
 import { theme } from "../theme";
+import { GlassIconButton } from "./GlassIconButton";
 
 type MiniPlayerBarProps = {
   title: string;
@@ -43,9 +43,17 @@ export function MiniPlayerBar({
             <LinearGradient colors={[theme.goldSoft, theme.primary]} style={[styles.fill, { width: fillWidth }]} />
           </View>
         </View>
-        <Pressable onPress={onPlayPress || onPress} hitSlop={8} style={styles.play}>
-          <Ionicons name={playing ? "pause" : "play"} size={16} color={theme.text} />
-        </Pressable>
+        <GlassIconButton
+          icon={playing ? "pause" : "play"}
+          variant="small"
+          size={42}
+          iconSize={16}
+          accessibilityLabel={playing ? "Pause audio" : "Play audio"}
+          onPress={(event) => {
+            event.stopPropagation();
+            (onPlayPress || onPress)();
+          }}
+        />
       </BlurView>
     </Pressable>
   );
@@ -100,13 +108,5 @@ const styles = StyleSheet.create({
   fill: {
     height: "100%",
     borderRadius: 1
-  },
-  play: {
-    width: 42,
-    height: 42,
-    borderRadius: 21,
-    alignItems: "center",
-    justifyContent: "center",
-    backgroundColor: theme.elevated
   }
 });

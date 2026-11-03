@@ -2,8 +2,10 @@ import { StatusBar } from "expo-status-bar";
 import { BlurView } from "expo-blur";
 import { LinearGradient } from "expo-linear-gradient";
 import { Ionicons } from "@expo/vector-icons";
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ActivityIndicator,
+  BackHandler,
   Image,
   ImageBackground,
   Modal,
@@ -17,18 +19,23 @@ import {
 import { SafeAreaProvider, SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
 import { CategoryPill } from "./src/components/CategoryPill";
 import { HeroMediaCard } from "./src/components/HeroMediaCard";
+import { GlassIconButton } from "./src/components/GlassIconButton";
 import { IconButton } from "./src/components/IconButton";
 import { MediaRow } from "./src/components/MediaRow";
 import { MiniPlayerBar } from "./src/components/MiniPlayerBar";
-import { Audio, AVPlaybackStatus, ResizeMode, Video as ExpoVideo } from "expo-av";
-import { fetchSuggestions, fetchTrending, fetchVideoDetails, getAudioPlayback, getPlayback, getStreamProxyUrl, NovaApiItem, NovaCategory, NovaDownloadFormat, searchVideos } from "./src/services/novaApi";
+import { PlayerGlassButton } from "./src/components/PlayerGlassButton";
+import { AudioPlayer, AudioStatus, createAudioPlayer, setAudioModeAsync } from "expo-audio";
+import { File, Paths } from "expo-file-system";
+import { completeHandler, createDownloadTask, directories, getExistingDownloadTasks, setConfig, type DownloadTask as BackgroundDownloadTask } from "@kesha-antonov/react-native-background-downloader";
+import { createVideoPlayer, isPictureInPictureSupported, VideoPlayer, VideoView } from "expo-video";
+import { fetchSuggestions, fetchTrending, fetchVideoDetails, getAudioPlayback, getDownloadUrl, getPlayback, getStreamProxyUrl, NovaApiItem, NovaCategory, NovaDownloadFormat, searchVideos } from "./src/services/novaApi";
+import { readDownloadManifest, writeDownloadManifest } from "./src/services/downloadStore";
+import { clearAudioSession, readAudioSession, writeAudioSession } from "./src/services/playbackStore";
 import { theme } from "./src/theme";
 
 type TabKey = "home" | "library" | "downloads" | "settings";
 type Screen = "tabs" | "search" | "details" | "videoPlayer" | "audioPlayer";
 type PlaybackMode = "none" | "video" | "audio";
-type Format = "Video - 1080p (MP4)" | "Video - 720p (MP4)" | "Audio - MP3 (320kbps)";
-
 type Video = {
   id: string;
   title: string;
@@ -48,15 +55,20 @@ type Video = {
   streamUrl?: string;
   playbackKind?: "video" | "audio";
   streamHeaders?: Record<string, string>;
+  downloadsAllowed?: boolean;
+  localFileUri?: string;
+  localFileType?: "video" | "audio";
 };
 
 type Download = {
   id: string;
   video: Video;
-  format: Format;
-  size: string;
+  format: NovaDownloadFormat;
+  fileUri: string;
+  bytesWritten: number;
+  totalBytes: number;
   progress: number;
-  speed: string;
+  error?: string;
   status: "active" | "paused" | "completed" | "failed";
 };
 
@@ -152,12 +164,6 @@ const homeCategories: Array<{ key: NovaCategory; label: string }> = [
 const recentSearches = ["lofi music", "chill beats", "gaming music", "javascript tutorial", "travel vlog"];
 const suggestions = ["lofi hip hop", "lofi chill", "lofi beats", "lofi live"];
 
-const initialDownloads: Download[] = [
-  { id: "d1", video: videos[0], format: "Video - 1080p (MP4)", size: "1.2 GB", progress: 74, speed: "18.6 MB/s", status: "active" },
-  { id: "d2", video: videos[1], format: "Audio - MP3 (320kbps)", size: "12.6 MB", progress: 42, speed: "3.2 MB/s", status: "active" },
-  { id: "d3", video: videos[3], format: "Audio - MP3 (320kbps)", size: "8.4 MB", progress: 100, speed: "Completed", status: "completed" }
-];
-
 const PLAYBACK_FAIL_TEXT = "This video could not be played. Try another result.";
 const AUDIO_FAIL_TEXT = "Audio playback is not available for this video.";
 const PLAYER_STALL_MS = 8000;
@@ -168,7 +174,26 @@ function logPlayer(event: string, extra?: Record<string, unknown>) {
   else console.log(`[NOVA][player] ${event}`);
 }
 
-function useInlineStream(video: Video) {
+function waitForAudioPlayerReady(player: AudioPlayer, timeoutMs = 15000) {
+  if (player.currentStatus.isLoaded) return Promise.resolve(true);
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    const finish = (ready: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      subscription.remove();
+      resolve(ready);
+    };
+    const subscription = player.addListener("playbackStatusUpdate", (status) => {
+      if (status.isLoaded) finish(true);
+      else if (status.error) finish(false);
+    });
+    const timer = setTimeout(() => finish(false), timeoutMs);
+  });
+}
+
+function useInlineStream(video: Video, player: VideoPlayer) {
   const [useProxy, setUseProxy] = useState(false);
   const [streamError, setStreamError] = useState<string | null>(null);
   const [buffering, setBuffering] = useState(false);
@@ -238,55 +263,78 @@ function useInlineStream(video: Video) {
     ? { uri: getStreamProxyUrl(video.id) }
     : { uri: video.streamUrl as string, headers: video.streamHeaders };
 
-  const onError = (error?: unknown) => {
+  useEffect(() => {
+    if (!video.streamUrl || video.playbackKind !== "video" || streamError) {
+      player.pause();
+      player.replaceAsync(null).catch(() => undefined);
+      return;
+    }
+    let cancelled = false;
+    const sourceKey = `${source.uri}:${JSON.stringify(source.headers || {})}`;
+    const playerWithSource = player as VideoPlayer & { __novaSourceKey?: string };
+    if (playerWithSource.__novaSourceKey === sourceKey && player.status !== "idle" && player.status !== "error") {
+      player.play();
+      return () => { cancelled = true; };
+    }
+    player.replaceAsync(source).then(() => {
+      playerWithSource.__novaSourceKey = sourceKey;
+      if (!cancelled) player.play();
+    }).catch((error) => onError(error));
+    return () => { cancelled = true; };
+  }, [player, video.id, video.streamUrl, video.playbackKind, useProxy, streamError]);
+
+  useEffect(() => {
+    const statusSub = player.addListener("statusChange", ({ status, error }) => {
+      if (status === "loading") setBuffering(true);
+      if (status === "readyToPlay") setBuffering(false);
+      if (status === "error") onError(error?.message || "Video playback error");
+    });
+    const playingSub = player.addListener("playingChange", ({ isPlaying }) => {
+      if (isPlaying) {
+        setBuffering(false);
+        playedRef.current = true;
+        clearStall();
+      }
+    });
+    return () => { statusSub.remove(); playingSub.remove(); };
+  }, [player, video.id]);
+
+  function onError(error?: unknown) {
     const message = typeof error === "string"
       ? error
       : error instanceof Error
         ? error.message
         : error
           ? JSON.stringify(error)
-          : "expo-av onError";
-    logPlayer(sourceKind === "proxy" ? "expo-av error on proxy" : "expo-av error on direct", { id: video.id, error: message });
-    failCurrent(sourceKind, "expo-av", message);
-  };
+          : "expo-video error";
+    logPlayer(sourceKind === "proxy" ? "expo-video error on proxy" : "expo-video error on direct", { id: video.id, error: message });
+    failCurrent(sourceKind, "expo-video", message);
+  }
 
-  const onStatus = (status: AVPlaybackStatus) => {
-    if (!status.isLoaded) {
-      setBuffering(true);
-      if (status.error) {
-        logPlayer("player status error", { id: video.id, error: status.error, source: sourceKind });
-        failCurrent(sourceKind, "status.error", status.error);
-      }
-      return { playing: false, buffering: true };
-    }
-    const isBuffering = Boolean(status.isBuffering) || !status.isPlaying;
+  const onStatus = () => {
+    const isBuffering = player.status === "loading";
     setBuffering(isBuffering);
-    if (status.isPlaying && !playedRef.current) {
+    if (player.playing && !playedRef.current) {
       playedRef.current = true;
       clearStall();
       logPlayer(sourceKind === "proxy" ? "proxy playback playing" : "direct playback playing", { id: video.id });
     }
-    return { playing: Boolean(status.isPlaying), buffering: isBuffering };
+    return {
+      playing: Boolean(player.playing),
+      buffering: isBuffering,
+      ended: false,
+      positionMillis: Math.round((player.currentTime || 0) * 1000),
+      durationMillis: Math.round((player.duration || 0) * 1000)
+    };
   };
 
   return { source, useProxy, streamError, buffering, onError, onStatus };
 }
 
-const MOCK_DOWNLOAD_FORMATS: NovaDownloadFormat[] = [
-  { formatId: "mock-4k", type: "video", quality: "4K", qualityLabel: "4K", ext: "mp4", filesizeLabel: "2.4 GB", hasVideo: true, hasAudio: true },
-  { formatId: "mock-1440", type: "video", quality: "1440p", qualityLabel: "1440p", ext: "mp4", filesizeLabel: "1.8 GB", hasVideo: true, hasAudio: false, requiresMerge: true },
-  { formatId: "mock-1080", type: "video", quality: "1080p", qualityLabel: "1080p", ext: "mp4", filesizeLabel: "1.2 GB", hasVideo: true, hasAudio: false, requiresMerge: true },
-  { formatId: "mock-720", type: "video", quality: "720p", qualityLabel: "720p", ext: "mp4", filesizeLabel: "856 MB", hasVideo: true, hasAudio: false, requiresMerge: true },
-  { formatId: "mock-480", type: "video", quality: "480p", qualityLabel: "480p", ext: "mp4", filesizeLabel: "420 MB", hasVideo: true, hasAudio: true },
-  { formatId: "mock-360", type: "video", quality: "360p", qualityLabel: "360p", ext: "mp4", filesizeLabel: "180 MB", hasVideo: true, hasAudio: true },
-  { formatId: "mock-m4a", type: "audio", quality: "M4A", qualityLabel: "M4A", ext: "m4a", filesizeLabel: "11.2 MB", hasAudio: true, hasVideo: false },
-  { formatId: "mock-mp3", type: "audio", quality: "MP3", qualityLabel: "MP3", ext: "mp3", filesizeLabel: "12.6 MB", hasAudio: true, hasVideo: false }
-];
-
 const DOWNLOAD_QUALITY_ORDER: Array<NovaDownloadFormat["quality"]> = ["4K", "1440p", "1080p", "720p", "480p", "360p", "M4A", "MP3"];
 
 function downloadFormatsFor(video: Video) {
-  const source = video.formats?.length ? video.formats : MOCK_DOWNLOAD_FORMATS;
+  const source = video.downloadsAllowed ? (video.formats || []).filter((format) => !format.requiresMerge && ["mp4", "m4a"].includes(format.ext)) : [];
   return [...source].sort((left, right) => {
     const leftKey = left.qualityLabel || left.quality;
     const rightKey = right.qualityLabel || right.quality;
@@ -306,6 +354,13 @@ function downloadRowMeta(format: NovaDownloadFormat) {
   if (format.type === "audio") return format.filesizeLabel || ext;
   if (format.requiresMerge) return `${ext} • requires audio merge`;
   return ext;
+}
+
+function formatBytes(bytes: number) {
+  if (!bytes || bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  const tier = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+  return `${(bytes / 1024 ** tier).toFixed(tier > 1 ? 1 : 0)} ${units[tier]}`;
 }
 
 const HOME_REGION = (process.env.EXPO_PUBLIC_NOVA_REGION || process.env.NOVA_REGION || "MA").toUpperCase();
@@ -354,7 +409,8 @@ function apiItemToVideo(item: NovaApiItem): Video {
     category: item.category,
     source: item.source,
     url: item.url,
-    formats: item.formats
+    formats: item.formats,
+    downloadsAllowed: item.downloadsAllowed
   };
 }
 
@@ -376,16 +432,21 @@ export default function App() {
   const [screen, setScreen] = useState<Screen>("tabs");
   const [selectedVideo, setSelectedVideo] = useState<Video>(videos[1]);
   const [query, setQuery] = useState("lofi music");
-  const [downloads, setDownloads] = useState(initialDownloads);
+  const [downloads, setDownloads] = useState<Download[]>([]);
+  const [downloadsLoaded, setDownloadsLoaded] = useState(false);
   const [favorites, setFavorites] = useState<string[]>(["chill"]);
   const [history, setHistory] = useState<string[]>(["weeknd", "chill", "tutorial"]);
   const [recentTerms, setRecentTerms] = useState(recentSearches);
   const [miniPlayerTrack, setMiniPlayerTrack] = useState<Video | null>(null);
+  const miniPlayerTrackRef = useRef<Video | null>(null);
   const [playbackMode, setPlaybackMode] = useState<PlaybackMode>("none");
+  const [pipActive, setPipActive] = useState(false);
   const [audioProgress, setAudioProgress] = useState(0);
   const [audioPositionMillis, setAudioPositionMillis] = useState(0);
   const [audioDurationMillis, setAudioDurationMillis] = useState(0);
+  const [currentPlaybackPositionMillis, setCurrentPlaybackPositionMillis] = useState(0);
   const playbackModeRef = useRef<PlaybackMode>("none");
+  const currentPlaybackPositionRef = useRef(0);
   const videoRequestRef = useRef(0);
   const audioRequestRef = useRef(0);
   const [showActions, setShowActions] = useState(false);
@@ -407,34 +468,141 @@ export default function App() {
   const upNextRequest = useRef(false);
   const [audioError, setAudioError] = useState<string | null>(null);
   const [miniAudioPlaying, setMiniAudioPlaying] = useState(false);
-  const soundRef = useRef<Audio.Sound | null>(null);
-  const inlineVideoRef = useRef<ExpoVideo | null>(null);
-  playbackModeRef.current = playbackMode;
+  const soundRef = useRef<AudioPlayer | null>(null);
+  const downloadTasksRef = useRef(new Map<string, BackgroundDownloadTask>());
+  const lastAudioPersistedAtRef = useRef(0);
+  const [inlineVideoPlayer] = useState(() => {
+    const player = createVideoPlayer(null);
+    player.timeUpdateEventInterval = 0.25;
+    player.staysActiveInBackground = true;
+    return player;
+  });
+  miniPlayerTrackRef.current = miniPlayerTrack;
+
+  const attachDownloadTask = (item: Download, task: BackgroundDownloadTask) => {
+    downloadTasksRef.current.set(item.id, task);
+    task.progress(({ bytesDownloaded, bytesTotal }) => {
+      setDownloads((rows) => rows.map((row) => row.id === item.id ? {
+        ...row,
+        status: task.state === "PAUSED" ? "paused" : "active",
+        bytesWritten: bytesDownloaded,
+        totalBytes: bytesTotal > 0 ? bytesTotal : row.totalBytes,
+        progress: bytesTotal > 0 ? Math.min(99, Math.floor((bytesDownloaded / bytesTotal) * 100)) : row.progress
+      } : row));
+    }).done(({ location, bytesDownloaded, bytesTotal }) => {
+      const fileUri = location.startsWith("file://") ? location : `file://${location}`;
+      setDownloads((rows) => rows.map((row) => row.id === item.id ? {
+        ...row,
+        fileUri,
+        bytesWritten: bytesDownloaded,
+        totalBytes: bytesTotal > 0 ? bytesTotal : bytesDownloaded,
+        progress: 100,
+        status: "completed",
+        error: undefined,
+        video: { ...row.video, localFileUri: fileUri, localFileType: row.format.type }
+      } : row));
+      downloadTasksRef.current.delete(item.id);
+      void completeHandler(task.id)?.catch((error) => logPlayer("download completion acknowledgement failed", { id: item.id, error: String(error) }));
+    }).error(({ error, errorCode }) => {
+      setDownloads((rows) => rows.map((row) => row.id === item.id ? {
+        ...row,
+        status: "failed",
+        error: `${error}${errorCode ? ` (${errorCode})` : ""}`
+      } : row));
+      downloadTasksRef.current.delete(item.id);
+      void completeHandler(task.id)?.catch((completionError) => logPlayer("download error acknowledgement failed", { id: item.id, error: String(completionError) }));
+    });
+  };
 
   useEffect(() => {
     return () => {
-      soundRef.current?.unloadAsync().catch(() => undefined);
+      soundRef.current?.clearLockScreenControls();
+      soundRef.current?.remove();
     };
   }, []);
 
   useEffect(() => {
-    const timer = setInterval(() => {
-      setDownloads((items) =>
-        items.map((item) => {
-          if (item.status !== "active") return item;
-          const nextProgress = Math.min(100, item.progress + Math.ceil(Math.random() * 4));
-          return {
-            ...item,
-            progress: nextProgress,
-            speed: nextProgress >= 100 ? "Completed" : item.speed,
-            status: nextProgress >= 100 ? "completed" : "active"
-          };
-        })
-      );
-    }, 1600);
-
-    return () => clearInterval(timer);
+    let cancelled = false;
+    let existingTasks: Promise<BackgroundDownloadTask[]>;
+    try {
+      setConfig({ progressInterval: 1000, progressMinBytes: 0, maxParallelDownloads: 2 });
+      existingTasks = getExistingDownloadTasks();
+    } catch {
+      existingTasks = Promise.resolve([]);
+    }
+    Promise.all([
+      readDownloadManifest<Download>(),
+      existingTasks.catch(() => [])
+    ]).then(async ([stored, tasks]) => {
+      const taskById = new Map(tasks.map((task) => [task.id, task]));
+      const recovered: Download[] = [];
+      for (const task of tasks) {
+        const metadata = task.metadata.downloadRecord as Download | undefined;
+        const record = stored.find((item) => item.id === task.id) || metadata;
+        if (!record) continue;
+        if (task.state === "DONE") {
+          const fileUri = record.fileUri.startsWith("file://") ? record.fileUri : `file://${record.fileUri}`;
+          recovered.push({ ...record, fileUri, bytesWritten: task.bytesDownloaded, totalBytes: task.bytesTotal, progress: 100, status: "completed", video: { ...record.video, localFileUri: fileUri, localFileType: record.format.type } });
+        } else {
+          const current = { ...record, status: task.state === "PAUSED" ? "paused" as const : "active" as const, bytesWritten: task.bytesDownloaded, totalBytes: task.bytesTotal > 0 ? task.bytesTotal : record.totalBytes };
+          recovered.push(current);
+          attachDownloadTask(current, task);
+        }
+      }
+      for (const item of stored) {
+        if (taskById.has(item.id)) continue;
+        const file = new File(item.fileUri);
+        if ((item.status === "completed" || (item.totalBytes > 0 && item.bytesWritten >= item.totalBytes)) && file.exists) {
+          recovered.push({ ...item, status: "completed", progress: 100, video: { ...item.video, localFileUri: item.fileUri, localFileType: item.format.type } });
+        } else if (item.status !== "failed") {
+          recovered.push({ ...item, status: "failed", error: "Transfer stopped. Retry to continue downloading." });
+        } else {
+          recovered.push(item);
+        }
+      }
+      if (cancelled) return;
+      setDownloads(recovered);
+      setDownloadsLoaded(true);
+    }).catch(() => setDownloadsLoaded(true));
+    return () => { cancelled = true; };
   }, []);
+
+  useEffect(() => {
+    if (!downloadsLoaded) return;
+    const timer = setTimeout(() => {
+      writeDownloadManifest(downloads).catch((error) => logPlayer("download manifest save failed", { error: String(error) }));
+    }, 400);
+    return () => clearTimeout(timer);
+  }, [downloads, downloadsLoaded]);
+
+  useEffect(() => {
+    let cancelled = false;
+    readAudioSession<Video>().then((session) => {
+      if (cancelled || !session?.track) return;
+      currentPlaybackPositionRef.current = Math.max(0, session.positionMillis || 0);
+      setCurrentPlaybackPositionMillis(currentPlaybackPositionRef.current);
+      setAudioPositionMillis(currentPlaybackPositionRef.current);
+      setAudioDurationMillis(Math.max(0, session.durationMillis || 0));
+      setAudioProgress(session.durationMillis > 0 ? Math.min(1, session.positionMillis / session.durationMillis) : 0);
+      setMiniPlayerTrack(session.track);
+      playbackModeRef.current = "audio";
+      setPlaybackMode("audio");
+    }).catch(() => undefined);
+    return () => { cancelled = true; };
+  }, []);
+
+  useEffect(() => {
+    if (playbackMode !== "audio" || !miniPlayerTrack) return;
+    const track = { ...miniPlayerTrack, streamUrl: undefined, streamHeaders: undefined, playbackKind: undefined };
+    const timer = setInterval(() => {
+      void writeAudioSession({
+        track,
+        positionMillis: currentPlaybackPositionRef.current,
+        durationMillis: audioDurationMillis
+      }).catch((error) => logPlayer("audio session save failed", { error: String(error) }));
+    }, 1500);
+    return () => clearInterval(timer);
+  }, [playbackMode, miniPlayerTrack, audioDurationMillis]);
 
   const fallbackResults = useMemo(() => {
     const term = query.trim().toLowerCase();
@@ -592,34 +760,47 @@ export default function App() {
     setPlaybackMode(mode);
   };
 
+  const updateSharedPlaybackPosition = (positionMillis: number) => {
+    const nextPosition = Math.max(0, Math.round(positionMillis));
+    currentPlaybackPositionRef.current = nextPosition;
+    setCurrentPlaybackPositionMillis(nextPosition);
+  };
+
   const resetAudioProgress = () => {
     setAudioProgress(0);
     setAudioPositionMillis(0);
     setAudioDurationMillis(0);
   };
 
-  const applyAudioStatus = (status: AVPlaybackStatus) => {
+  const applyAudioStatus = (status: AudioStatus) => {
     if (playbackModeRef.current !== "audio") return;
     if (!status.isLoaded) {
       setMiniAudioPlaying(false);
       return;
     }
-    const duration = status.durationMillis || 0;
-    const position = status.positionMillis || 0;
+    const duration = Math.round((status.duration || 0) * 1000);
+    const position = Math.round((status.currentTime || 0) * 1000);
     setAudioPositionMillis(position);
     setAudioDurationMillis(duration);
+    updateSharedPlaybackPosition(position);
+    if (miniPlayerTrackRef.current && Date.now() - lastAudioPersistedAtRef.current >= 2500) {
+      lastAudioPersistedAtRef.current = Date.now();
+      const track = { ...miniPlayerTrackRef.current, streamUrl: undefined, streamHeaders: undefined, playbackKind: undefined };
+      void writeAudioSession({ track, positionMillis: position, durationMillis: duration }).catch(() => undefined);
+    }
     if (status.didJustFinish) {
       setAudioProgress(1);
       setMiniAudioPlaying(false);
+      soundRef.current?.clearLockScreenControls();
       return;
     }
-    setMiniAudioPlaying(Boolean(status.isPlaying));
+    setMiniAudioPlaying(Boolean(status.playing));
     setAudioProgress(duration > 0 ? Math.min(1, Math.max(0, position / duration)) : 0);
   };
 
   const stopVideoSession = () => {
-    inlineVideoRef.current?.pauseAsync().catch(() => undefined);
-    inlineVideoRef.current?.unloadAsync().catch(() => undefined);
+    inlineVideoPlayer.pause();
+    inlineVideoPlayer.replaceAsync(null).catch(() => undefined);
     setPlaybackResolving(false);
     setPlaybackError(null);
     setSelectedVideo((current) => ({
@@ -631,9 +812,8 @@ export default function App() {
   };
 
   const unloadAudio = () => {
-    soundRef.current?.setOnPlaybackStatusUpdate(null);
-    soundRef.current?.stopAsync().catch(() => undefined);
-    soundRef.current?.unloadAsync().catch(() => undefined);
+    soundRef.current?.clearLockScreenControls();
+    soundRef.current?.remove();
     soundRef.current = null;
     setMiniAudioPlaying(false);
     resetAudioProgress();
@@ -642,14 +822,11 @@ export default function App() {
   const hideMiniPlayer = () => {
     unloadAudio();
     setMiniPlayerTrack(null);
+    void clearAudioSession().catch(() => undefined);
   };
 
   const leaveDetails = () => {
-    if (playbackModeRef.current === "video") {
-      videoRequestRef.current += 1;
-      stopVideoSession();
-      setPlaybackModeNow("none");
-    }
+    // Details only leaves while audio is global or PiP has successfully taken ownership.
     setScreen("tabs");
   };
 
@@ -660,16 +837,17 @@ export default function App() {
     hideMiniPlayer();
     setPlaybackResolving(false);
     setPlaybackError(null);
+    updateSharedPlaybackPosition(0);
     setSelectedVideo({
       ...video,
-      streamUrl: undefined,
+      streamUrl: video.localFileUri,
       streamHeaders: undefined,
-      playbackKind: undefined
+      playbackKind: video.localFileType
     });
     setAudioError(null);
     setHistory((items) => [video.id, ...items.filter((id) => id !== video.id)].slice(0, 12));
     setScreen("details");
-    const lookupId = video.source === "yt-dlp" ? video.id : video.url?.includes("watch?v=") ? video.url : "";
+    const lookupId = video.localFileUri ? "" : video.source === "yt-dlp" ? video.id : video.url?.includes("watch?v=") ? video.url : "";
     if (!lookupId) {
       setDetailsLoading(false);
       return;
@@ -702,21 +880,37 @@ export default function App() {
     startPlayback(video);
   };
 
-  const startPlayback = (video = selectedVideo) => {
+  const startPlayback = (video = selectedVideo, resumePositionMillis = currentPlaybackPositionRef.current) => {
+    if (video.localFileUri && video.localFileType === "video") {
+      hideMiniPlayer();
+      updateSharedPlaybackPosition(resumePositionMillis);
+      setPlaybackModeNow("video");
+      audioRequestRef.current += 1;
+      setPlaybackResolving(false);
+      setPlaybackError(null);
+      setSelectedVideo({ ...video, streamUrl: video.localFileUri, playbackKind: "video", streamHeaders: undefined });
+      return;
+    }
     const lookupId = playbackLookupId(video);
-    if (!lookupId) {
+    if (!lookupId && !video.localFileUri) {
       setPlaybackError(null);
       return;
     }
 
     hideMiniPlayer();
+    updateSharedPlaybackPosition(resumePositionMillis);
     setPlaybackModeNow("video");
     const requestId = ++videoRequestRef.current;
     audioRequestRef.current += 1;
+    setSelectedVideo((current) => (
+      current.id === video.id
+        ? { ...current, streamUrl: undefined, streamHeaders: undefined, playbackKind: undefined }
+        : current
+    ));
     setPlaybackResolving(true);
     setPlaybackError(null);
     setAudioError(null);
-    Audio.setAudioModeAsync({ playsInSilentModeIOS: true, staysActiveInBackground: false }).catch(() => undefined);
+    setAudioModeAsync({ playsInSilentMode: true, shouldPlayInBackground: true, interruptionMode: "doNotMix" }).catch(() => undefined);
     logPlayer("resolve playback", { id: lookupId });
     getPlayback(lookupId)
       .then((playback) => {
@@ -770,26 +964,37 @@ export default function App() {
 
   const toggleMiniAudio = () => {
     const sound = soundRef.current;
-    if (!sound || playbackModeRef.current !== "audio") return;
-    sound.getStatusAsync().then((status) => {
+    if (playbackModeRef.current !== "audio") return;
+    if (!sound && miniPlayerTrackRef.current) {
+      void playAudio(miniPlayerTrackRef.current);
+      return;
+    }
+    if (!sound) return;
+    const status = sound.currentStatus;
       if (!status.isLoaded) return;
-      if (status.isPlaying) {
-        sound.pauseAsync();
+      if (status.playing) {
+        sound.pause();
         return;
       }
       const finished = status.didJustFinish || (
-        Boolean(status.durationMillis) &&
-        status.positionMillis >= (status.durationMillis || 0) - 200
+        Boolean(status.duration) &&
+        status.currentTime >= (status.duration || 0) - 0.2
       );
       if (finished) {
-        sound.setPositionAsync(0).then(() => sound.playAsync()).catch(() => undefined);
+        sound.seekTo(0).then(() => sound.play()).catch(() => undefined);
         return;
       }
-      sound.playAsync();
-    }).catch(() => undefined);
+      sound.play();
   };
 
-  const playAudio = (video = selectedVideo) => {
+  const playAudio = async (video = selectedVideo) => {
+    let resumePositionMillis = currentPlaybackPositionRef.current;
+    try {
+      resumePositionMillis = Math.round(inlineVideoPlayer.currentTime * 1000) || resumePositionMillis;
+    } catch {
+      // Preserve the latest shared position if the video stream is already unloading.
+    }
+    updateSharedPlaybackPosition(resumePositionMillis);
     setPlaybackModeNow("audio");
     const requestId = ++audioRequestRef.current;
     videoRequestRef.current += 1;
@@ -806,8 +1011,21 @@ export default function App() {
       return;
     }
 
-    Audio.setAudioModeAsync({ playsInSilentModeIOS: true, staysActiveInBackground: false }).catch(() => undefined);
-    getAudioPlayback(lookupId)
+    setAudioModeAsync({ playsInSilentMode: true, shouldPlayInBackground: true, interruptionMode: "doNotMix" }).catch(() => undefined);
+    (video.localFileUri
+      ? Promise.resolve({
+        id: video.id,
+        title: video.title,
+        channel: video.channel,
+        thumbnail: video.thumb,
+        duration: video.duration,
+        streamUrl: video.localFileUri,
+        streamType: "audio" as const,
+        headers: undefined,
+        sourceUrl: video.url,
+        formats: video.formats
+      })
+      : getAudioPlayback(lookupId))
       .catch(() => {
         if (!video.streamUrl) throw new Error(AUDIO_FAIL_TEXT);
         return {
@@ -838,23 +1056,50 @@ export default function App() {
           source: "yt-dlp",
           formats: playback.formats?.length ? playback.formats : video.formats
         };
-        const play = (uri: string, headers?: Record<string, string>) =>
-          Audio.Sound.createAsync(
-            { uri, headers },
-            { shouldPlay: true, progressUpdateIntervalMillis: 250 },
-            applyAudioStatus
-          );
         unloadAudio();
         if (playbackModeRef.current !== "audio" || requestId !== audioRequestRef.current) return;
-        const { sound } = await play(playback.streamUrl, playback.headers).catch(() => play(getStreamProxyUrl(next.id, { mode: "audio" })));
+        let sound = createAudioPlayer({ uri: playback.streamUrl, headers: playback.headers }, { updateInterval: 250 });
+        if (!(await waitForAudioPlayerReady(sound))) {
+          sound.remove();
+          sound = createAudioPlayer({ uri: getStreamProxyUrl(next.id, { mode: "audio" }) }, { updateInterval: 250 });
+        }
+        if (!(await waitForAudioPlayerReady(sound))) {
+          sound.remove();
+          throw new Error(AUDIO_FAIL_TEXT);
+        }
         if (playbackModeRef.current !== "audio" || requestId !== audioRequestRef.current) {
-          sound.unloadAsync().catch(() => undefined);
+          sound.remove();
           return;
         }
         soundRef.current = sound;
-        sound.setOnPlaybackStatusUpdate(applyAudioStatus);
+        sound.addListener("playbackStatusUpdate", applyAudioStatus);
+        sound.setActiveForLockScreen(true, {
+          title: next.title,
+          artist: next.channel,
+          albumTitle: "NOVA",
+          artworkUrl: next.thumb
+        }, {
+          showSeekForward: true,
+          showSeekBackward: true,
+          showNextTrack: false,
+          showPreviousTrack: false,
+          seekForwardIntervalSeconds: 30,
+          seekBackwardIntervalSeconds: 30
+        });
+        if (resumePositionMillis > 0) {
+          await sound.seekTo(resumePositionMillis / 1000).catch((error) => {
+            logPlayer("audio resume seek failed", { id: next.id, error: String(error) });
+          });
+        }
+        sound.play();
         setMiniPlayerTrack(next);
         setMiniAudioPlaying(true);
+        const persistedTrack = { ...next, streamUrl: undefined, streamHeaders: undefined, playbackKind: undefined };
+        void writeAudioSession({
+          track: persistedTrack,
+          positionMillis: resumePositionMillis,
+          durationMillis: Math.round((sound.currentStatus.duration || 0) * 1000)
+        }).catch(() => undefined);
       })
       .catch(() => {
         if (playbackModeRef.current !== "audio" || requestId !== audioRequestRef.current) return;
@@ -864,24 +1109,30 @@ export default function App() {
       });
   };
 
-  const addDownload = (format: Format, video = selectedVideo) => {
-    const exists = downloads.some((item) => item.video.id === video.id && item.format === format);
-    if (!exists) {
-      setDownloads((items) => [
-        {
-          id: `${video.id}-${format}`,
-          video,
-          format,
-          size: format.includes("1080") ? "1.2 GB" : format.includes("720") ? "856 MB" : "320 MB",
-          progress: format.includes("MP3") ? 18 : 6,
-          speed: format.includes("MP3") ? "2.4 MB/s" : "9.8 MB/s",
-          status: "active"
-        },
-        ...items
-      ]);
+  const returnToVideoFromMiniPlayer = async () => {
+    const track = miniPlayerTrack;
+    if (!track) return;
+
+    let resumePositionMillis = currentPlaybackPositionRef.current;
+    try {
+      if (soundRef.current) resumePositionMillis = Math.round(soundRef.current.currentTime * 1000) || resumePositionMillis;
+    } catch {
+      // Continue with the most recent shared position.
     }
-    setActiveTab("downloads");
-    setScreen("tabs");
+    updateSharedPlaybackPosition(resumePositionMillis);
+    audioRequestRef.current += 1;
+    unloadAudio();
+    setMiniPlayerTrack(null);
+    void clearAudioSession().catch(() => undefined);
+    setSelectedVideo({
+      ...track,
+      streamUrl: undefined,
+      streamHeaders: undefined,
+      playbackKind: undefined
+    });
+    setHistory((items) => [track.id, ...items.filter((id) => id !== track.id)].slice(0, 12));
+    setScreen("details");
+    startPlayback(track, resumePositionMillis);
   };
 
   const toggleFavorite = (video = selectedVideo) => {
@@ -892,6 +1143,115 @@ export default function App() {
     ? Math.min(1, Math.max(0, audioPositionMillis / audioDurationMillis))
     : audioProgress;
   const visibleMiniPlayer = playbackMode === "audio" ? miniPlayerTrack : null;
+
+  const startDownload = async (video: Video, format: NovaDownloadFormat) => {
+    if (!video.downloadsAllowed || video.source !== "yt-dlp") {
+      throw new Error("Downloads are enabled only for items with verified rights.");
+    }
+    const id = `${video.id}-${format.formatId}`;
+    const existing = downloads.find((item) => item.id === id);
+    if (existing?.status === "completed") return;
+    const safeId = id.replace(/[^A-Za-z0-9_-]/g, "_");
+    const filename = `${safeId}.${format.ext}`;
+    const fileUri = new File(Paths.document, filename).uri;
+    const record: Download = {
+      id,
+      video,
+      format,
+      fileUri,
+      bytesWritten: 0,
+      totalBytes: format.filesize || 0,
+      progress: 0,
+      status: "active"
+    };
+    setDownloads((rows) => [record, ...rows.filter((row) => row.id !== id)]);
+    const task = createDownloadTask({
+      id,
+      url: getDownloadUrl(video.id, format.formatId),
+      destination: `${directories.documents}/${filename}`,
+      maxRedirects: 3,
+      metadata: { downloadRecord: record }
+    });
+    attachDownloadTask(record, task);
+    task.start();
+  };
+
+  const pauseDownload = async (item: Download) => {
+    const task = downloadTasksRef.current.get(item.id);
+    if (!task) return;
+    try {
+      await task.pause();
+      setDownloads((rows) => rows.map((row) => row.id === item.id ? { ...row, status: "paused" } : row));
+    } catch (error) {
+      setDownloads((rows) => rows.map((row) => row.id === item.id ? { ...row, error: String(error) } : row));
+    }
+  };
+
+  const resumeDownload = (item: Download) => {
+    const task = downloadTasksRef.current.get(item.id);
+    if (task) {
+      task.resume().catch((error) => setDownloads((rows) => rows.map((row) => row.id === item.id ? { ...row, error: String(error) } : row)));
+    } else {
+      startDownload(item.video, item.format).catch((error) => {
+        setDownloads((rows) => rows.map((row) => row.id === item.id ? { ...row, status: "failed", error: String(error) } : row));
+      });
+    }
+  };
+
+  const cancelDownload = (item: Download) => {
+    const task = downloadTasksRef.current.get(item.id);
+    if (task) {
+      void task.stop();
+      downloadTasksRef.current.delete(item.id);
+    }
+    try {
+      const file = new File(item.fileUri);
+      if (file.exists) file.delete();
+    } catch {
+      // The manifest entry is still removed if a partial file cannot be deleted.
+    }
+    setDownloads((rows) => rows.filter((row) => row.id !== item.id));
+  };
+
+  const handleDownload = async (video: Video, format: NovaDownloadFormat) => {
+    await startDownload(video, format);
+  };
+
+  const detailsContent = (
+    <DetailsScreen
+      video={selectedVideo}
+      isFavorite={favorites.includes(selectedVideo.id)}
+      loading={detailsLoading}
+      resolving={playbackResolving}
+      playbackError={playbackError}
+      audioError={audioError}
+      upNext={upNext}
+      upNextLoading={upNextLoading}
+      upNextLoadingMore={upNextLoadingMore}
+      upNextHasMore={upNextHasMore}
+      onLoadMore={loadMoreSuggestions}
+      onBack={leaveDetails}
+      onPlay={() => selectedVideo.localFileType === "audio" ? playAudio() : startPlayback()}
+      onFullscreen={() => setScreen("videoPlayer")}
+      onAudio={() => playAudio()}
+      onDownload={handleDownload}
+      onFavorite={() => toggleFavorite()}
+      onActions={() => setShowActions(true)}
+      onOpenSuggestion={openDetails}
+      playbackMode={playbackMode}
+      videoPlayer={inlineVideoPlayer}
+      resumePositionMillis={currentPlaybackPositionMillis}
+      onPlaybackPositionChange={updateSharedPlaybackPosition}
+      hasMiniPlayer={Boolean(visibleMiniPlayer)}
+      hostVisible={screen === "details" || pipActive}
+      screenActive={screen === "details"}
+      onPiPStart={() => setPipActive(true)}
+      onPiPStop={() => {
+        setPipActive(false);
+        setScreen("details");
+      }}
+    />
+  );
 
   const content = screen === "search" ? (
     <SearchScreen
@@ -906,38 +1266,16 @@ export default function App() {
       onOpen={openDetails}
       onPlay={playVideo}
     />
-  ) : screen === "details" ? (
-    <DetailsScreen
-      video={selectedVideo}
-      isFavorite={favorites.includes(selectedVideo.id)}
-      loading={detailsLoading}
-      resolving={playbackResolving}
-      playbackError={playbackError}
-      audioError={audioError}
-      upNext={upNext}
-      upNextLoading={upNextLoading}
-      upNextLoadingMore={upNextLoadingMore}
-      upNextHasMore={upNextHasMore}
-      onLoadMore={loadMoreSuggestions}
-      onBack={leaveDetails}
-      onPlay={() => startPlayback()}
-      onFullscreen={() => setScreen("videoPlayer")}
-      onAudio={() => playAudio()}
-      onFavorite={() => toggleFavorite()}
-      onActions={() => setShowActions(true)}
-      onOpenSuggestion={openDetails}
-      playbackMode={playbackMode}
-      videoRef={inlineVideoRef as React.RefObject<ExpoVideo>}
-      miniPlayer={visibleMiniPlayer}
-      miniPlaying={miniAudioPlaying}
-      miniProgress={miniAudioProgress}
-      onToggleMiniAudio={toggleMiniAudio}
-    />
-  ) : screen === "videoPlayer" ? (
+  ) : screen === "details" ? null : screen === "videoPlayer" ? (
     <VideoPlayerScreen
       video={selectedVideo}
-      videoRef={inlineVideoRef as React.RefObject<ExpoVideo>}
-      onBack={() => setScreen("details")}
+      videoPlayer={inlineVideoPlayer}
+      onBack={leaveDetails}
+      onPiPStart={() => setPipActive(true)}
+      onPiPStop={() => {
+        setPipActive(false);
+        setScreen("details");
+      }}
       onAudio={() => {
         playAudio();
         setScreen("details");
@@ -949,11 +1287,6 @@ export default function App() {
     <TabsShell
       activeTab={activeTab}
       setActiveTab={setActiveTab}
-      miniPlayer={visibleMiniPlayer}
-      miniPlaying={miniAudioPlaying}
-      miniProgress={miniAudioProgress}
-      onMiniPress={() => undefined}
-      onMiniPlayPress={toggleMiniAudio}
     >
       {activeTab === "home" && (
         <HomeScreen
@@ -973,7 +1306,15 @@ export default function App() {
           onSettings={() => setActiveTab("settings")}
         />
       )}
-      {activeTab === "downloads" && <DownloadsScreen downloads={downloads} setDownloads={setDownloads} onOpen={openDetails} />}
+      {activeTab === "downloads" && (
+        <DownloadsScreen
+          downloads={downloads}
+          onOpen={openDetails}
+          onPause={pauseDownload}
+          onResume={resumeDownload}
+          onCancel={cancelDownload}
+        />
+      )}
       {activeTab === "library" && (
         <LibraryScreen favorites={favorites} history={history} onOpen={openDetails} onPlay={playVideo} onActions={() => setShowActions(true)} />
       )}
@@ -985,16 +1326,30 @@ export default function App() {
     <SafeAreaProvider>
       <View style={styles.app}>
         <StatusBar style="light" />
+        <View
+          pointerEvents={screen === "details" ? "auto" : "none"}
+          style={screen === "details" ? styles.detailsHost : pipActive ? styles.pipHost : styles.inactiveDetailsHost}
+        >
+          {detailsContent}
+        </View>
         {content}
+        {visibleMiniPlayer ? (
+          <MiniPlayerBar
+            title={visibleMiniPlayer.title}
+            channel={visibleMiniPlayer.channel}
+            thumb={visibleMiniPlayer.thumb}
+            progress={miniAudioProgress}
+            playing={miniAudioPlaying}
+            bottom={screen === "tabs" ? 64 : 12}
+            onPress={returnToVideoFromMiniPlayer}
+            onPlayPress={toggleMiniAudio}
+          />
+        ) : null}
         {showActions && (
           <ActionSheet
             video={selectedVideo}
             isFavorite={favorites.includes(selectedVideo.id)}
             onClose={() => setShowActions(false)}
-            onDownload={(format) => {
-              setShowActions(false);
-              addDownload(format);
-            }}
             onFavorite={() => {
               toggleFavorite();
               setShowActions(false);
@@ -1031,36 +1386,15 @@ function SplashLikeHeader() {
 function TabsShell({
   activeTab,
   setActiveTab,
-  miniPlayer,
-  miniPlaying,
-  miniProgress,
-  onMiniPress,
-  onMiniPlayPress,
   children
 }: {
   activeTab: TabKey;
   setActiveTab: (tab: TabKey) => void;
-  miniPlayer: Video | null;
-  miniPlaying?: boolean;
-  miniProgress?: number;
-  onMiniPress: () => void;
-  onMiniPlayPress?: () => void;
   children: React.ReactNode;
 }) {
   return (
     <SafeAreaView style={styles.safe} edges={["left", "right", "bottom"]}>
       <View style={styles.main}>{children}</View>
-      {miniPlayer && (
-        <MiniPlayerBar
-          title={miniPlayer.title}
-          channel={miniPlayer.channel}
-          thumb={miniPlayer.thumb}
-          progress={miniProgress}
-          playing={miniPlaying}
-          onPress={onMiniPress}
-          onPlayPress={onMiniPlayPress}
-        />
-      )}
       <View style={styles.tabBar}>
         <TabButton tab="home" activeTab={activeTab} label="Home" icon="home-outline" activeIcon="home" onPress={setActiveTab} />
         <TabButton tab="library" activeTab={activeTab} label="Library" icon="library-outline" activeIcon="library" onPress={setActiveTab} />
@@ -1303,15 +1637,19 @@ function DetailsScreen({
   onPlay,
   onFullscreen,
   onAudio,
+  onDownload,
   onFavorite,
   onActions,
   onOpenSuggestion,
   playbackMode,
-  videoRef,
-  miniPlayer,
-  miniPlaying,
-  miniProgress,
-  onToggleMiniAudio
+  videoPlayer,
+  resumePositionMillis,
+  onPlaybackPositionChange,
+  hasMiniPlayer,
+  hostVisible,
+  screenActive,
+  onPiPStart,
+  onPiPStop
 }: {
   video: Video;
   isFavorite: boolean;
@@ -1328,34 +1666,85 @@ function DetailsScreen({
   onPlay: () => void;
   onFullscreen: () => void;
   onAudio: () => void;
+  onDownload: (video: Video, format: NovaDownloadFormat) => Promise<void>;
   onFavorite: () => void;
   onActions: () => void;
   onOpenSuggestion: (video: Video) => void;
   playbackMode: PlaybackMode;
-  videoRef: React.RefObject<ExpoVideo>;
-  miniPlayer: Video | null;
-  miniPlaying: boolean;
-  miniProgress: number;
-  onToggleMiniAudio: () => void;
+  videoPlayer: VideoPlayer;
+  resumePositionMillis: number;
+  onPlaybackPositionChange: (positionMillis: number) => void;
+  hasMiniPlayer: boolean;
+  hostVisible: boolean;
+  screenActive: boolean;
+  onPiPStart: () => void;
+  onPiPStop: () => void;
 }) {
   const insets = useSafeAreaInsets();
+  const videoViewRef = useRef<VideoView>(null);
   const hideTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const playingRef = useRef(false);
+  const resumeAppliedRef = useRef(false);
   const [showFormats, setShowFormats] = useState(false);
-  const [downloadNotice, setDownloadNotice] = useState(false);
+  const [downloadNotice, setDownloadNotice] = useState<string | null>(null);
+  const [pipUnavailable, setPipUnavailable] = useState(false);
   const [overlayVisible, setOverlayVisible] = useState(true);
-  const { source, useProxy, streamError, buffering, onError, onStatus } = useInlineStream(video);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [hasStarted, setHasStarted] = useState(false);
+  const [hasEnded, setHasEnded] = useState(false);
+  const [positionMillis, setPositionMillis] = useState(0);
+  const [durationMillis, setDurationMillis] = useState(0);
+  const { streamError, buffering, onStatus } = useInlineStream(video, videoPlayer);
   const formats = downloadFormatsFor(video);
   const videoMode = playbackMode === "video";
   const hasStream = Boolean(video.streamUrl);
   const playerError = videoMode ? streamError || playbackError : null;
   const inlineVideo = videoMode && hasStream && video.playbackKind === "video" && !playerError;
   const showLoading = videoMode && (resolving || (inlineVideo && buffering));
+  const showPlaybackControls = inlineVideo && !showLoading && !playerError && overlayVisible;
+  const showProgress = hasStarted && !hasEnded && !showLoading && !playerError && (!isPlaying || overlayVisible);
+  const showSeekControls = showPlaybackControls && hasStarted;
+  const showPlayerChrome = showPlaybackControls && hasStarted;
+
+  const handleDetailsBack = useCallback(async () => {
+    if (!videoMode) {
+      onBack();
+      return;
+    }
+    if (!hasStarted || videoPlayer.status !== "readyToPlay" || !isPictureInPictureSupported()) {
+      setPipUnavailable(true);
+      return;
+    }
+    try {
+      const view = videoViewRef.current;
+      if (!view) throw new Error("The video surface is not mounted");
+      await view.startPictureInPicture();
+      setPipUnavailable(false);
+      onPiPStart();
+      onBack();
+    } catch (error) {
+      logPlayer("PiP unavailable; keeping playback in Details", { id: video.id, error: String(error) });
+      setPipUnavailable(true);
+    }
+  }, [videoMode, onBack, hasStarted, videoPlayer, onPiPStart, video.id]);
+  const detailsBackHandlerRef = useRef(handleDetailsBack);
+  useEffect(() => {
+    detailsBackHandlerRef.current = handleDetailsBack;
+  }, [handleDetailsBack]);
+
+  useEffect(() => {
+    if (!screenActive) return;
+    const subscription = BackHandler.addEventListener("hardwareBackPress", () => {
+      void detailsBackHandlerRef.current();
+      return true;
+    });
+    return () => subscription.remove();
+  }, [screenActive]);
 
   useEffect(() => {
     if (videoMode) return;
-    videoRef.current?.pauseAsync().catch(() => undefined);
-    videoRef.current?.unloadAsync().catch(() => undefined);
+    videoPlayer.pause();
+    videoPlayer.replaceAsync(null).catch(() => undefined);
   }, [videoMode]);
 
   const clearHideTimer = () => {
@@ -1375,10 +1764,36 @@ function DetailsScreen({
     if (playingRef.current) scheduleHide();
   };
 
-  const onVideoStatus = (status: AVPlaybackStatus) => {
-    const next = onStatus(status);
-    if (!next.playing || next.buffering) {
+  function onVideoStatus() {
+    const next = onStatus();
+    setIsPlaying(next.playing);
+    setHasEnded(next.ended);
+    setPositionMillis(next.positionMillis);
+    setDurationMillis(next.durationMillis);
+    if (next.playing) setHasStarted(true);
+    if (videoPlayer.status === "readyToPlay") {
+      const shouldResume = !resumeAppliedRef.current && resumePositionMillis > 0;
+      if (shouldResume) {
+        resumeAppliedRef.current = true;
+        const resumeAt = next.durationMillis
+          ? Math.min(resumePositionMillis, next.durationMillis)
+          : resumePositionMillis;
+        try { videoPlayer.currentTime = resumeAt / 1000; } catch (error) {
+          logPlayer("video resume seek failed", { id: video.id, error: String(error) });
+        }
+      } else {
+        onPlaybackPositionChange(next.positionMillis);
+      }
+    }
+
+    if (next.buffering) {
       playingRef.current = next.playing;
+      setOverlayVisible(true);
+      clearHideTimer();
+      return;
+    }
+    if (!next.playing) {
+      playingRef.current = false;
       setOverlayVisible(true);
       clearHideTimer();
       return;
@@ -1389,22 +1804,75 @@ function DetailsScreen({
       setOverlayVisible(true);
       scheduleHide();
     }
-  };
+  }
+
+  useEffect(() => {
+    const player = videoPlayer;
+    const update = () => onVideoStatus();
+    const timeSub = player.addListener("timeUpdate", update);
+    const playingSub = player.addListener("playingChange", update);
+    const statusSub = player.addListener("statusChange", update);
+    const endSub = player.addListener("playToEnd", () => {
+      setHasEnded(true);
+      setIsPlaying(false);
+      setOverlayVisible(true);
+    });
+    return () => { timeSub.remove(); playingSub.remove(); statusSub.remove(); endSub.remove(); };
+  }, [videoPlayer, video.id]);
 
   useEffect(() => {
     setShowFormats(false);
-    setDownloadNotice(false);
+    setDownloadNotice(null);
+    setPipUnavailable(false);
     setOverlayVisible(true);
+    setIsPlaying(false);
+    setHasStarted(false);
+    setHasEnded(false);
+    setPositionMillis(0);
+    setDurationMillis(0);
+    resumeAppliedRef.current = false;
     playingRef.current = false;
     clearHideTimer();
     return () => clearHideTimer();
   }, [video.id, video.streamUrl]);
 
+  const toggleInlinePlayback = async () => {
+    if (showLoading || playerError) return;
+    if (hasEnded) {
+      videoPlayer.replay();
+      setHasEnded(false);
+      return;
+    }
+    if (isPlaying) {
+      videoPlayer.pause();
+    } else {
+      videoPlayer.play();
+    }
+  };
+
+  const seekInlineVideo = async (offsetMillis: number) => {
+    if (showLoading || playerError || !hasStarted) return;
+    if (offsetMillis > 0 && durationMillis <= 0) return;
+    const targetPosition = offsetMillis < 0
+      ? Math.max(0, positionMillis + offsetMillis)
+      : Math.min(durationMillis, positionMillis + offsetMillis);
+    try {
+      videoPlayer.currentTime = targetPosition / 1000;
+      setPositionMillis(targetPosition);
+      onPlaybackPositionChange(targetPosition);
+      revealOverlay();
+    } catch (error) {
+      logPlayer("inline seek failed", { id: video.id, targetPosition, error: String(error) });
+    }
+  };
+
+  const progress = durationMillis > 0 ? Math.min(100, Math.max(0, (positionMillis / durationMillis) * 100)) : 0;
+
   return (
     <SafeAreaView style={styles.safe} edges={["left", "right", "bottom"]}>
       <ScrollView
         style={styles.detailScreen}
-        contentContainerStyle={[styles.detailScrollContent, miniPlayer ? styles.detailScrollWithMini : null]}
+        contentContainerStyle={[styles.detailScrollContent, hasMiniPlayer ? styles.detailScrollWithMini : null]}
         showsVerticalScrollIndicator={false}
         scrollEventThrottle={16}
         onScroll={({ nativeEvent }) => {
@@ -1414,60 +1882,129 @@ function DetailsScreen({
       >
         <View style={[styles.inlinePlayer, { paddingTop: insets.top }]}>
           <View style={styles.inlineStage}>
-            {inlineVideo ? (
-              <ExpoVideo
-                ref={videoRef}
-                key={`${useProxy ? "proxy" : "direct"}-${video.id}`}
-                source={source}
+        {inlineVideo && hostVisible ? (
+              <VideoView
+                ref={videoViewRef}
+                player={videoPlayer}
                 style={StyleSheet.absoluteFill}
-                resizeMode={ResizeMode.CONTAIN}
-                shouldPlay
-                useNativeControls
-                onPlaybackStatusUpdate={onVideoStatus}
-                onError={onError}
+                contentFit="contain"
+                nativeControls={false}
+                allowsPictureInPicture
+                startsPictureInPictureAutomatically
+                onPictureInPictureStart={onPiPStart}
+                onPictureInPictureStop={onPiPStop}
               />
             ) : (
               <ImageBackground source={{ uri: video.thumb || video.hero }} style={StyleSheet.absoluteFill} imageStyle={styles.inlinePoster}>
                 <View style={styles.inlineScrim} />
-                {playerError ? (
-                  <View style={styles.inlinePlayHit} pointerEvents="none">
+                {pipUnavailable ? (
+                  <View style={styles.inlinePlayHit}>
+                    <Text style={styles.inlinePlayerStatus}>Picture in Picture is unavailable. Playback is still active here.</Text>
+                    <Pressable style={styles.inlineRetryButton} onPress={() => setPipUnavailable(false)}>
+                      <Text style={styles.inlineRetryText}>Continue watching</Text>
+                    </Pressable>
+                  </View>
+                ) : playerError ? (
+                  <View style={styles.inlinePlayHit}>
                     <Text style={styles.inlinePlayerStatus}>{playerError}</Text>
+                    <Pressable style={styles.inlineRetryButton} onPress={onPlay}>
+                      <Text style={styles.inlineRetryText}>Retry</Text>
+                    </Pressable>
                   </View>
                 ) : videoMode && resolving ? null : (
-                  <Pressable style={styles.inlinePlayHit} onPress={onPlay}>
-                    <View style={styles.heroPlayGradient}>
-                      <Ionicons name="play" size={22} color="#171209" />
-                    </View>
-                  </Pressable>
+                  <View style={styles.inlinePlayHit}>
+                    <PlayerGlassButton
+                      icon="play"
+                      size={60}
+                      iconSize={28}
+                      accessibilityLabel="Play video"
+                      onPress={onPlay}
+                    />
+                  </View>
                 )}
                 {!(videoMode && resolving) && !playerError ? <DurationBadge duration={video.duration} /> : null}
               </ImageBackground>
             )}
             {showLoading ? (
-              <View style={styles.inlinePlayHit} pointerEvents="none">
-                <View style={styles.heroPlayGradient}>
-                  <Ionicons name="hourglass-outline" size={22} color="#171209" />
-                </View>
+              <View style={[styles.inlinePlayHit, styles.inlineLoadingOverlay]} pointerEvents="none">
+                <ActivityIndicator size="large" color={theme.primary2} />
                 <Text style={styles.inlinePlayerStatus}>Loading video...</Text>
               </View>
             ) : null}
-            {inlineVideo && !overlayVisible ? (
+            {inlineVideo && !showLoading && !overlayVisible ? (
               <Pressable style={styles.inlineTapCatch} onPress={revealOverlay} />
             ) : null}
-            {(!inlineVideo || overlayVisible) ? (
+            {showPlaybackControls ? (
+              <Pressable style={styles.inlineControlLayer} onPress={toggleInlinePlayback}>
+                <View style={styles.inlinePlaybackCluster}>
+                  {showSeekControls ? (
+                    <PlayerGlassButton
+                      icon="play-back"
+                      badge="30"
+                      size={48}
+                      iconSize={20}
+                      accessibilityLabel="Back 30 seconds"
+                      onPress={(event) => {
+                        event.stopPropagation();
+                        seekInlineVideo(-30000);
+                      }}
+                    />
+                  ) : null}
+                  <PlayerGlassButton
+                    icon={isPlaying ? "pause" : "play"}
+                    size={60}
+                    iconSize={28}
+                    accessibilityLabel={isPlaying ? "Pause" : "Play"}
+                    onPress={(event) => {
+                      event.stopPropagation();
+                      toggleInlinePlayback();
+                    }}
+                  />
+                  {showSeekControls ? (
+                    <PlayerGlassButton
+                      icon="play-forward"
+                      badge="30"
+                      size={48}
+                      iconSize={20}
+                      accessibilityLabel="Forward 30 seconds"
+                      disabled={durationMillis <= 0}
+                      onPress={(event) => {
+                        event.stopPropagation();
+                        seekInlineVideo(30000);
+                      }}
+                    />
+                  ) : null}
+                </View>
+              </Pressable>
+            ) : null}
+            {showProgress ? (
+              <View style={styles.inlineProgressWrap} pointerEvents="none">
+                <ProgressBar value={progress} />
+              </View>
+            ) : null}
+            {showPlayerChrome ? (
               <View style={styles.inlineChrome}>
-                <IconButton icon="chevron-back" onPress={onBack} />
-                <IconButton icon="scan-outline" onPress={onFullscreen} />
+                <PlayerGlassButton icon="chevron-back" size={42} iconSize={19} accessibilityLabel="Back" onPress={handleDetailsBack} />
+                <PlayerGlassButton icon="scan-outline" size={42} iconSize={19} accessibilityLabel="Fullscreen" onPress={onFullscreen} />
+              </View>
+            ) : null}
+            {playbackMode === "audio" ? (
+              <View style={styles.inlineChrome}>
+                <PlayerGlassButton icon="chevron-back" size={42} iconSize={19} accessibilityLabel="Back" onPress={handleDetailsBack} />
+              </View>
+            ) : null}
+            {playerError && !showLoading ? (
+              <View style={styles.inlineChrome}>
+                <PlayerGlassButton icon="chevron-back" size={42} iconSize={19} accessibilityLabel="Back" onPress={handleDetailsBack} />
               </View>
             ) : null}
           </View>
         </View>
         <View style={styles.detailBody}>
+          {pipUnavailable && inlineVideo ? <InlineStatus icon="alert-circle-outline" text="Picture in Picture is unavailable. Playback is still active here." /> : null}
           {loading && <InlineStatus icon="sync-outline" text="Loading video details..." />}
-          {videoMode && resolving && <InlineStatus icon="sync-outline" text="Loading video..." />}
-          {playerError ? <InlineStatus icon="alert-circle-outline" text={playerError} /> : null}
           {audioError ? <InlineStatus icon="alert-circle-outline" text={audioError} /> : null}
-          {downloadNotice ? <InlineStatus icon="download-outline" text="Download coming next" /> : null}
+          {downloadNotice ? <InlineStatus icon="download-outline" text={downloadNotice} /> : null}
           <Text numberOfLines={3} style={styles.detailTitle}>{video.title}</Text>
           <View style={styles.channelRow}>
             <Image source={{ uri: video.avatar }} style={styles.avatar} />
@@ -1496,31 +2033,25 @@ function DetailsScreen({
           ) : null}
         </View>
       </ScrollView>
-      {miniPlayer ? (
-        <MiniPlayerBar
-          title={miniPlayer.title}
-          channel={miniPlayer.channel}
-          thumb={miniPlayer.thumb}
-          progress={miniProgress}
-          playing={miniPlaying}
-          bottom={12}
-          onPress={() => undefined}
-          onPlayPress={onToggleMiniAudio}
-        />
-      ) : null}
       <Modal visible={showFormats} transparent animationType="slide" onRequestClose={() => setShowFormats(false)}>
         <Pressable style={styles.sheetBackdrop} onPress={() => setShowFormats(false)}>
           <Pressable style={styles.formatSheet} onPress={() => undefined}>
             <View style={styles.sheetHandle} />
             <Text style={styles.sheetTitle}>Download</Text>
-            <Text style={styles.sheetCopy}>Choose a format. File downloads come in the next phase.</Text>
+            <Text style={styles.sheetCopy}>{video.downloadsAllowed ? "Choose a format to save for offline playback." : "Downloads are available only for items NOVA is explicitly authorized to store."}</Text>
+            {formats.length === 0 ? <InlineStatus icon="lock-closed-outline" text="No authorized downloadable formats for this item." /> : null}
             {formats.map((format) => (
               <Pressable
                 key={format.formatId}
                 style={styles.sheetRow}
-                onPress={() => {
-                  setShowFormats(false);
-                  setDownloadNotice(true);
+                onPress={async () => {
+                  try {
+                    await onDownload(video, format);
+                    setDownloadNotice("Download started. Progress is shown in Downloads.");
+                    setShowFormats(false);
+                  } catch (error) {
+                    setDownloadNotice(error instanceof Error ? error.message : "Unable to start download.");
+                  }
                 }}
               >
                 <View style={styles.formatIcon}>
@@ -1530,7 +2061,7 @@ function DetailsScreen({
                   <Text style={styles.resultTitle}>{downloadRowTitle(format)}</Text>
                   <Text style={styles.videoMeta}>{downloadRowMeta(format)}</Text>
                 </View>
-                <Text style={styles.formatSoon}>Coming next</Text>
+                <Ionicons name="download-outline" size={18} color={theme.primary} />
               </Pressable>
             ))}
             <Pressable style={styles.sheetClose} onPress={() => setShowFormats(false)}>
@@ -1545,32 +2076,65 @@ function DetailsScreen({
 
 function VideoPlayerScreen({
   video,
-  videoRef,
+  videoPlayer,
   onBack,
+  onPiPStart,
+  onPiPStop,
   onAudio
 }: {
   video: Video;
-  videoRef: React.RefObject<ExpoVideo>;
+  videoPlayer: VideoPlayer;
   onBack: () => void;
+  onPiPStart: () => void;
+  onPiPStop: () => void;
   onAudio: () => void;
 }) {
+  const videoViewRef = useRef<VideoView>(null);
+  const [pipUnavailable, setPipUnavailable] = useState(false);
   const hasStream = Boolean(video.streamUrl) && video.playbackKind === "video";
-  const { source, useProxy, streamError, buffering, onError, onStatus } = useInlineStream(video);
+  const { streamError, buffering } = useInlineStream(video, videoPlayer);
+
+  const requestBack = useCallback(async () => {
+    if (!hasStream || videoPlayer.status !== "readyToPlay" || !isPictureInPictureSupported()) {
+      setPipUnavailable(true);
+      return;
+    }
+    try {
+      await videoViewRef.current?.startPictureInPicture();
+      onPiPStart();
+      onBack();
+    } catch (error) {
+      logPlayer("fullscreen PiP unavailable; keeping playback", { id: video.id, error: String(error) });
+      setPipUnavailable(true);
+    }
+  }, [hasStream, videoPlayer, onPiPStart, onBack, video.id]);
+  const fullscreenBackHandlerRef = useRef(requestBack);
+  useEffect(() => {
+    fullscreenBackHandlerRef.current = requestBack;
+  }, [requestBack]);
+
+  useEffect(() => {
+    const subscription = BackHandler.addEventListener("hardwareBackPress", () => {
+      void fullscreenBackHandlerRef.current();
+      return true;
+    });
+    return () => subscription.remove();
+  }, []);
 
   return (
     <SafeAreaView style={styles.playerSafe} edges={["left", "right", "bottom"]}>
       <View style={styles.fullPlayer}>
         {hasStream && !streamError ? (
-          <ExpoVideo
-            ref={videoRef}
-            key={`${useProxy ? "proxy" : "direct"}-${video.id}`}
-            source={source}
+          <VideoView
+            ref={videoViewRef}
+            player={videoPlayer}
             style={StyleSheet.absoluteFill}
-            resizeMode={ResizeMode.CONTAIN}
-            shouldPlay
-            useNativeControls
-            onPlaybackStatusUpdate={onStatus}
-            onError={onError}
+            contentFit="contain"
+            nativeControls
+            allowsPictureInPicture
+            startsPictureInPictureAutomatically
+            onPictureInPictureStart={onPiPStart}
+            onPictureInPictureStop={onPiPStop}
           />
         ) : null}
         {hasStream && !streamError && buffering ? (
@@ -1594,8 +2158,9 @@ function VideoPlayerScreen({
             </View>
           </ImageBackground>
         ) : null}
+        {pipUnavailable ? <View style={styles.playerError}><Text style={styles.playerErrorText}>Picture in Picture is unavailable. Playback is still active here.</Text></View> : null}
         <View style={styles.floatingTop}>
-          <IconCircle icon="chevron-back" onPress={onBack} />
+          <IconCircle icon="chevron-back" onPress={requestBack} />
           <View style={styles.headerActions}>
             <IconCircle icon="tv-outline" />
             <IconCircle icon="settings-outline" />
@@ -1631,39 +2196,18 @@ function AudioPlayerScreen({ video, onBack, onDetails }: { video: Video; onBack:
 
   useEffect(() => {
     if (!video.streamUrl) return;
-    let sound: Audio.Sound | undefined;
-    let cancelled = false;
+    let sound: AudioPlayer | undefined;
     setStreamError(null);
 
-    const play = (uri: string, headers?: Record<string, string>) =>
-      Audio.Sound.createAsync({ uri, headers }, { shouldPlay: true });
-
-    play(video.streamUrl, video.streamHeaders)
-      .then(({ sound: next }) => {
-        if (cancelled) {
-          next.unloadAsync();
-          return;
-        }
-        sound = next;
-      })
-      .catch(() => {
-        if (cancelled) return;
-        play(getStreamProxyUrl(video.id))
-          .then(({ sound: next }) => {
-            if (cancelled) {
-              next.unloadAsync();
-              return;
-            }
-            sound = next;
-          })
-          .catch(() => {
-            if (!cancelled) setStreamError(PLAYBACK_FAIL_TEXT);
-          });
-      });
+    sound = createAudioPlayer({ uri: video.streamUrl, headers: video.streamHeaders });
+    const statusSub = sound.addListener("playbackStatusUpdate", (status) => {
+      if (status.error) setStreamError(PLAYBACK_FAIL_TEXT);
+    });
+    sound.play();
 
     return () => {
-      cancelled = true;
-      sound?.unloadAsync();
+      statusSub.remove();
+      sound?.remove();
     };
   }, [video.id, video.streamUrl, video.streamHeaders]);
 
@@ -1706,18 +2250,23 @@ function AudioPlayerScreen({ video, onBack, onDetails }: { video: Video; onBack:
 
 function DownloadsScreen({
   downloads,
-  setDownloads,
-  onOpen
+  onOpen,
+  onPause,
+  onResume,
+  onCancel
 }: {
   downloads: Download[];
-  setDownloads: React.Dispatch<React.SetStateAction<Download[]>>;
   onOpen: (video: Video) => void;
+  onPause: (item: Download) => void;
+  onResume: (item: Download) => void;
+  onCancel: (item: Download) => void;
 }) {
   const active = downloads.filter((item) => item.status === "active");
   const paused = downloads.filter((item) => item.status === "paused");
   const completed = downloads.filter((item) => item.status === "completed");
   const failed = downloads.filter((item) => item.status === "failed");
   const inProgress = [...active, ...paused, ...failed];
+  const storedBytes = completed.reduce((sum, item) => sum + (item.bytesWritten || 0), 0);
   return (
     <View style={styles.plainScreen}>
       <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
@@ -1729,35 +2278,28 @@ function DownloadsScreen({
         <View style={styles.storageCard}>
           <View style={styles.inlineBetween}>
             <Text style={styles.storageLabel}>Storage</Text>
-            <Text style={styles.videoMeta}>68% used · 42.6 GB / 64 GB</Text>
+            <Text style={styles.videoMeta}>{formatBytes(storedBytes)} stored · {formatBytes(Paths.availableDiskSpace)} free</Text>
           </View>
-          <ProgressBar value={68} />
+          <ProgressBar value={storedBytes + Paths.availableDiskSpace > 0 ? (storedBytes / (storedBytes + Paths.availableDiskSpace)) * 100 : 0} />
         </View>
         <Text style={styles.screenTitleSmall}>Active downloads</Text>
+        {inProgress.length === 0 ? <InlineStatus icon="download-outline" text="No active downloads." /> : null}
         {inProgress.map((item) => (
           <DownloadCard
             key={item.id}
             item={item}
             onOpen={onOpen}
-            onToggle={() =>
-              setDownloads((rows) =>
-                rows.map((row) => {
-                  if (row.id !== item.id) return row;
-                  if (row.status === "failed") return { ...row, status: "active", speed: "3.8 MB/s" };
-                  if (row.status === "paused") return { ...row, status: "active", speed: "4.8 MB/s" };
-                  return { ...row, status: "paused", speed: "Paused" };
-                })
-              )
-            }
-            onCancel={() => setDownloads((rows) => rows.filter((row) => row.id !== item.id))}
+            onToggle={() => item.status === "active" ? onPause(item) : onResume(item)}
+            onCancel={() => onCancel(item)}
           />
         ))}
         <Text style={styles.screenTitleSmall}>Completed</Text>
         {completed.map((item) => (
           <Pressable key={item.id} onPress={() => onOpen(item.video)}>
-            <ResultMini video={item.video} meta={`${item.format.replace("Audio - ", "")} · ${item.size}`} completed />
+            <ResultMini video={item.video} meta={`${downloadRowTitle(item.format)} · ${formatBytes(item.bytesWritten)}`} completed />
           </Pressable>
         ))}
+        {completed.length === 0 ? <InlineStatus icon="checkmark-circle-outline" text="Completed downloads will appear here." /> : null}
       </ScrollView>
     </View>
   );
@@ -1861,13 +2403,11 @@ function ActionSheet({
   video,
   isFavorite,
   onClose,
-  onDownload,
   onFavorite
 }: {
   video: Video;
   isFavorite: boolean;
   onClose: () => void;
-  onDownload: (format: Format) => void;
   onFavorite: () => void;
 }) {
   return (
@@ -1876,8 +2416,8 @@ function ActionSheet({
       <BlurView intensity={34} tint="dark" style={styles.actionSheet}>
         <View style={styles.sheetHandle} />
         <ResultMini video={video} meta="4:23 · MP4 · 1080p" />
-        <SheetAction icon="download-outline" label="Download (Video)" onPress={() => onDownload("Video - 1080p (MP4)")} />
-        <SheetAction icon="musical-notes-outline" label="Download (MP3)" onPress={() => onDownload("Audio - MP3 (320kbps)")} />
+        <SheetAction icon="download-outline" label="Download Video · Coming next" disabled />
+        <SheetAction icon="musical-notes-outline" label="Download MP3 · Coming next" disabled />
         <SheetAction icon={isFavorite ? "heart" : "heart-outline"} label={isFavorite ? "Remove from Favorites" : "Add to Favorites"} onPress={onFavorite} />
         <SheetAction icon="list-outline" label="Add to Playlist" />
         <SheetAction icon="share-social-outline" label="Share" />
@@ -1939,22 +2479,24 @@ function DownloadCard({
   onToggle: () => void;
   onCancel: () => void;
 }) {
-  const statusLabel = item.status === "failed" ? "Failed" : item.status === "paused" ? "Paused" : `${item.progress}% · ${item.speed}`;
+  const statusLabel = item.status === "failed" ? item.error || "Download failed" : item.status === "paused" ? "Paused" : `${item.progress}% · ${formatBytes(item.bytesWritten)}${item.totalBytes > 0 ? ` / ${formatBytes(item.totalBytes)}` : ""}`;
   const actionIcon = item.status === "failed" || item.status === "paused" ? "play" : "pause";
   return (
-    <Pressable style={styles.downloadCard} onPress={() => onOpen(item.video)}>
+    <Pressable style={styles.downloadCard} onPress={item.status === "completed" ? () => onOpen(item.video) : undefined}>
       <Image source={{ uri: item.video.thumb }} style={styles.downloadThumb} />
       <View style={styles.downloadCopy}>
         <Text numberOfLines={1} style={styles.resultTitle}>{item.video.title}</Text>
-        <Text style={styles.videoMeta}>{item.format.replace("Video - ", "")}</Text>
-        <ProgressBar value={item.progress} slim />
+        <Text style={styles.videoMeta}>{downloadRowTitle(item.format)}</Text>
+        {item.status !== "failed" ? <ProgressBar value={item.progress} slim /> : null}
         <Text style={[styles.videoMeta, item.status === "failed" && styles.failedText]}>{statusLabel}</Text>
       </View>
-      <Pressable style={styles.pauseMini} onPress={onToggle}>
-        <Ionicons name={actionIcon} size={18} color="#fff" />
-      </Pressable>
+      {item.status !== "completed" ? (
+        <Pressable style={styles.pauseMini} onPress={onToggle}>
+          <Ionicons name={actionIcon} size={18} color="#fff" />
+        </Pressable>
+      ) : null}
       <Pressable style={styles.cancelMini} onPress={onCancel}>
-        <Ionicons name="close" size={18} color="#fff" />
+        <Ionicons name={item.status === "completed" ? "trash-outline" : "close"} size={18} color="#fff" />
       </Pressable>
     </Pressable>
   );
@@ -2023,7 +2565,7 @@ function FormatRow({
   onPress
 }: {
   icon: keyof typeof Ionicons.glyphMap;
-  label: Format;
+  label: string;
   size: string;
   onPress: () => void;
 }) {
@@ -2064,9 +2606,9 @@ function RoundAction({
   onPress?: () => void;
 }) {
   return (
-    <Pressable style={styles.roundAction} onPress={onPress}>
+    <Pressable style={({ pressed }) => [styles.roundAction, pressed && styles.roundActionPressed]} onPress={onPress}>
       <View style={[styles.roundActionIcon, active && styles.roundActionActive]}>
-        <Ionicons name={icon} size={20} color="#fff" />
+        <Ionicons name={icon} size={20} color="#FFFFFF" />
       </View>
       <Text style={styles.roundActionLabel}>{label}</Text>
     </Pressable>
@@ -2074,19 +2616,25 @@ function RoundAction({
 }
 
 function IconCircle({ icon, onPress }: { icon: keyof typeof Ionicons.glyphMap; onPress?: () => void }) {
-  return (
-    <Pressable style={styles.iconCircle} onPress={onPress}>
-      <Ionicons name={icon} size={20} color="#fff" />
-    </Pressable>
-  );
+  return <GlassIconButton icon={icon} onPress={onPress} accessibilityLabel={icon} />;
 }
 
-function SheetAction({ icon, label, onPress }: { icon: keyof typeof Ionicons.glyphMap; label: string; onPress?: () => void }) {
+function SheetAction({
+  icon,
+  label,
+  onPress,
+  disabled = false
+}: {
+  icon: keyof typeof Ionicons.glyphMap;
+  label: string;
+  onPress?: () => void;
+  disabled?: boolean;
+}) {
   return (
-    <Pressable style={styles.sheetAction} onPress={onPress}>
+    <Pressable disabled={disabled} style={[styles.sheetAction, disabled && styles.sheetActionDisabled]} onPress={onPress}>
       <Ionicons name={icon} size={20} color="#fff" />
       <Text style={styles.sheetActionText}>{label}</Text>
-      <Ionicons name="chevron-forward" size={16} color="rgba(255,255,255,0.35)" />
+      {!disabled ? <Ionicons name="chevron-forward" size={16} color="rgba(255,255,255,0.35)" /> : null}
     </Pressable>
   );
 }
@@ -2160,6 +2708,19 @@ const styles = StyleSheet.create({
   app: {
     flex: 1,
     backgroundColor: theme.bg
+  },
+  detailsHost: {
+    flex: 1
+  },
+  pipHost: {
+    ...StyleSheet.absoluteFill,
+    opacity: 0,
+    zIndex: -1
+  },
+  inactiveDetailsHost: {
+    ...StyleSheet.absoluteFill,
+    opacity: 0,
+    zIndex: -2
   },
   safe: {
     flex: 1,
@@ -2358,16 +2919,6 @@ const styles = StyleSheet.create({
     alignItems: "center",
     gap: 10
   },
-  iconCircle: {
-    width: 44,
-    height: 44,
-    borderRadius: 22,
-    alignItems: "center",
-    justifyContent: "center",
-    backgroundColor: theme.elevated,
-    borderWidth: 1,
-    borderColor: theme.border
-  },
   greeting: {
     color: theme.text,
     fontSize: 24,
@@ -2462,7 +3013,7 @@ const styles = StyleSheet.create({
     width: 178
   },
   largeCardImage: {
-    ...StyleSheet.absoluteFillObject,
+    ...StyleSheet.absoluteFill,
     width: "100%",
     height: "100%"
   },
@@ -2671,7 +3222,7 @@ const styles = StyleSheet.create({
     resizeMode: "cover"
   },
   inlineScrim: {
-    ...StyleSheet.absoluteFillObject,
+    ...StyleSheet.absoluteFill,
     backgroundColor: "rgba(5,5,6,0.28)"
   },
   inlinePlayHit: {
@@ -2699,6 +3250,45 @@ const styles = StyleSheet.create({
     fontWeight: "600",
     textAlign: "center"
   },
+  inlineLoadingOverlay: {
+    backgroundColor: "rgba(0,0,0,0.62)"
+  },
+  inlineRetryButton: {
+    minWidth: 96,
+    height: 40,
+    borderRadius: 20,
+    paddingHorizontal: 20,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: theme.primary
+  },
+  inlineRetryText: {
+    color: "#171209",
+    fontSize: 14,
+    fontWeight: "800"
+  },
+  inlineControlLayer: {
+    ...StyleSheet.absoluteFill,
+    zIndex: 2,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: "rgba(0,0,0,0.2)"
+  },
+  inlinePlaybackCluster: {
+    minWidth: 58,
+    height: 62,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 28
+  },
+  inlineProgressWrap: {
+    position: "absolute",
+    left: 12,
+    right: 12,
+    bottom: 6,
+    zIndex: 3
+  },
   inlineChrome: {
     position: "absolute",
     top: 10,
@@ -2710,7 +3300,7 @@ const styles = StyleSheet.create({
     alignItems: "center"
   },
   inlineTapCatch: {
-    ...StyleSheet.absoluteFillObject,
+    ...StyleSheet.absoluteFill,
     zIndex: 3
   },
   upNextList: {
@@ -2804,14 +3394,6 @@ const styles = StyleSheet.create({
   heroPlay: {
     alignSelf: "center"
   },
-  heroPlayGradient: {
-    width: 56,
-    height: 56,
-    borderRadius: 28,
-    alignItems: "center",
-    justifyContent: "center",
-    backgroundColor: theme.primary
-  },
   detailBody: {
     padding: 18,
     paddingBottom: 168
@@ -2898,6 +3480,9 @@ const styles = StyleSheet.create({
     alignItems: "center",
     gap: 7
   },
+  roundActionPressed: {
+    opacity: 0.72
+  },
   roundActionIcon: {
     width: 46,
     height: 46,
@@ -2959,7 +3544,7 @@ const styles = StyleSheet.create({
     backgroundColor: "#000"
   },
   playerError: {
-    ...StyleSheet.absoluteFillObject,
+    ...StyleSheet.absoluteFill,
     alignItems: "center",
     justifyContent: "center",
     paddingHorizontal: 28
@@ -3367,7 +3952,7 @@ const styles = StyleSheet.create({
     backgroundColor: "rgba(255,255,255,0.12)"
   },
   sheetBackdrop: {
-    ...StyleSheet.absoluteFillObject,
+    ...StyleSheet.absoluteFill,
     justifyContent: "flex-end",
     backgroundColor: "rgba(0,0,0,0.48)"
   },
@@ -3394,6 +3979,9 @@ const styles = StyleSheet.create({
     gap: 14,
     borderTopWidth: 1,
     borderTopColor: "rgba(255,255,255,0.08)"
+  },
+  sheetActionDisabled: {
+    opacity: 0.48
   },
   sheetActionText: {
     flex: 1,
