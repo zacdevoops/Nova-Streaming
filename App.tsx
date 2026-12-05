@@ -14,7 +14,8 @@ import {
   StyleSheet,
   Text,
   TextInput,
-  View
+  View,
+  useWindowDimensions
 } from "react-native";
 import { SafeAreaProvider, SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
 import { CategoryPill } from "./src/components/CategoryPill";
@@ -24,11 +25,13 @@ import { IconButton } from "./src/components/IconButton";
 import { MediaRow } from "./src/components/MediaRow";
 import { MiniPlayerBar } from "./src/components/MiniPlayerBar";
 import { PlayerGlassButton } from "./src/components/PlayerGlassButton";
+import { YouTubeEmbed, YouTubeEmbedHandle } from "./src/components/YouTubeEmbed";
 import { AudioPlayer, AudioStatus, createAudioPlayer, setAudioModeAsync } from "expo-audio";
 import { File, Paths } from "expo-file-system";
 import { completeHandler, createDownloadTask, directories, getExistingDownloadTasks, setConfig, type DownloadTask as BackgroundDownloadTask } from "@kesha-antonov/react-native-background-downloader";
 import { createVideoPlayer, isPictureInPictureSupported, VideoPlayer, VideoView } from "expo-video";
-import { fetchSuggestions, fetchTrending, fetchVideoDetails, getAudioPlayback, getDownloadUrl, getPlayback, getStreamProxyUrl, NovaApiItem, NovaCategory, NovaDownloadFormat, searchVideos } from "./src/services/novaApi";
+import { PLAYER_STATES } from "react-native-youtube-iframe";
+import { fetchSuggestions, fetchTrending, fetchVideoDetails, NovaApiItem, NovaCategory, NovaDownloadFormat, searchVideos } from "./src/services/novaApi";
 import { readDownloadManifest, writeDownloadManifest } from "./src/services/downloadStore";
 import { clearAudioSession, readAudioSession, writeAudioSession } from "./src/services/playbackStore";
 import { theme } from "./src/theme";
@@ -50,12 +53,18 @@ type Video = {
   description: string;
   category?: NovaCategory;
   source?: "mock" | "yt-dlp";
+  sourceType?: "youtube" | "rss-podcast" | "open-media" | "local" | "unknown";
   url?: string;
+  audioUrl?: string;
+  downloadAuthorization?: {
+    source: "rss-podcast" | "open-media";
+    license: string;
+    verified: true;
+  };
   formats?: NovaDownloadFormat[];
   streamUrl?: string;
   playbackKind?: "video" | "audio";
   streamHeaders?: Record<string, string>;
-  downloadsAllowed?: boolean;
   localFileUri?: string;
   localFileType?: "video" | "audio";
 };
@@ -166,8 +175,6 @@ const suggestions = ["lofi hip hop", "lofi chill", "lofi beats", "lofi live"];
 
 const PLAYBACK_FAIL_TEXT = "This video could not be played. Try another result.";
 const AUDIO_FAIL_TEXT = "Audio playback is not available for this video.";
-const PLAYER_STALL_MS = 8000;
-const PROXY_STALL_MS = 14000;
 
 function logPlayer(event: string, extra?: Record<string, unknown>) {
   if (extra) console.log(`[NOVA][player] ${event}`, extra);
@@ -194,147 +201,60 @@ function waitForAudioPlayerReady(player: AudioPlayer, timeoutMs = 15000) {
 }
 
 function useInlineStream(video: Video, player: VideoPlayer) {
-  const [useProxy, setUseProxy] = useState(false);
   const [streamError, setStreamError] = useState<string | null>(null);
   const [buffering, setBuffering] = useState(false);
-  const sourceKindRef = useRef<"direct" | "proxy" | "failed">("direct");
-  const playedRef = useRef(false);
-  const stallRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  const clearStall = () => {
-    if (stallRef.current) {
-      clearTimeout(stallRef.current);
-      stallRef.current = null;
-    }
-  };
-
-  const armStall = (proxy: boolean) => {
-    clearStall();
-    const kind = proxy ? "proxy" : "direct";
-    stallRef.current = setTimeout(() => {
-      if (playedRef.current) return;
-      failCurrent(kind, proxy ? "proxy stall" : "direct stall");
-    }, proxy ? PROXY_STALL_MS : PLAYER_STALL_MS);
-  };
-
-  const failCurrent = (source: "direct" | "proxy", reason: string, error?: string) => {
-    if (source !== sourceKindRef.current) {
-      logPlayer("ignore stale player error", { id: video.id, source, active: sourceKindRef.current, reason });
-      return;
-    }
-    if (source === "direct") {
-      logPlayer("direct stream failed", { id: video.id, reason, error });
-      const proxyUrl = getStreamProxyUrl(video.id);
-      logPlayer("proxy fallback starts", { id: video.id, uri: proxyUrl });
-      sourceKindRef.current = "proxy";
-      playedRef.current = false;
-      setUseProxy(true);
-      setBuffering(true);
-      armStall(true);
-      return;
-    }
-    logPlayer("proxy fallback failed", { id: video.id, reason, error });
-    sourceKindRef.current = "failed";
-    clearStall();
-    setStreamError(PLAYBACK_FAIL_TEXT);
-    setBuffering(false);
-  };
 
   useEffect(() => {
-    sourceKindRef.current = "direct";
-    playedRef.current = false;
-    setUseProxy(false);
     setStreamError(null);
-    setBuffering(Boolean(video.streamUrl && video.playbackKind === "video"));
-    clearStall();
-    if (video.streamUrl && video.playbackKind === "video") {
-      logPlayer("direct stream starts", {
-        id: video.id,
-        uri: video.streamUrl,
-        hasHeaders: Boolean(video.streamHeaders && Object.keys(video.streamHeaders).length)
-      });
-      armStall(false);
-    }
-    return () => clearStall();
-  }, [video.id, video.streamUrl, video.playbackKind]);
-
-  const sourceKind = useProxy ? "proxy" : "direct";
-  const source = useProxy
-    ? { uri: getStreamProxyUrl(video.id) }
-    : { uri: video.streamUrl as string, headers: video.streamHeaders };
-
-  useEffect(() => {
-    if (!video.streamUrl || video.playbackKind !== "video" || streamError) {
+    setBuffering(Boolean(video.localFileUri && video.localFileType === "video"));
+    if (!video.localFileUri || video.localFileType !== "video") {
       player.pause();
       player.replaceAsync(null).catch(() => undefined);
       return;
     }
+
     let cancelled = false;
-    const sourceKey = `${source.uri}:${JSON.stringify(source.headers || {})}`;
-    const playerWithSource = player as VideoPlayer & { __novaSourceKey?: string };
-    if (playerWithSource.__novaSourceKey === sourceKey && player.status !== "idle" && player.status !== "error") {
-      player.play();
-      return () => { cancelled = true; };
-    }
-    player.replaceAsync(source).then(() => {
-      playerWithSource.__novaSourceKey = sourceKey;
+    player.replaceAsync({ uri: video.localFileUri }).then(() => {
       if (!cancelled) player.play();
-    }).catch((error) => onError(error));
+    }).catch((error) => {
+      if (!cancelled) setStreamError(PLAYBACK_FAIL_TEXT);
+      logPlayer("local video load failed", { id: video.id, error: String(error) });
+    });
     return () => { cancelled = true; };
-  }, [player, video.id, video.streamUrl, video.playbackKind, useProxy, streamError]);
+  }, [player, video.id, video.localFileUri, video.localFileType]);
 
   useEffect(() => {
     const statusSub = player.addListener("statusChange", ({ status, error }) => {
       if (status === "loading") setBuffering(true);
       if (status === "readyToPlay") setBuffering(false);
-      if (status === "error") onError(error?.message || "Video playback error");
+      if (status === "error") {
+        setStreamError(PLAYBACK_FAIL_TEXT);
+        logPlayer("local video playback failed", { id: video.id, error: error?.message });
+      }
     });
     const playingSub = player.addListener("playingChange", ({ isPlaying }) => {
-      if (isPlaying) {
-        setBuffering(false);
-        playedRef.current = true;
-        clearStall();
-      }
+      if (isPlaying) setBuffering(false);
     });
     return () => { statusSub.remove(); playingSub.remove(); };
   }, [player, video.id]);
 
-  function onError(error?: unknown) {
-    const message = typeof error === "string"
-      ? error
-      : error instanceof Error
-        ? error.message
-        : error
-          ? JSON.stringify(error)
-          : "expo-video error";
-    logPlayer(sourceKind === "proxy" ? "expo-video error on proxy" : "expo-video error on direct", { id: video.id, error: message });
-    failCurrent(sourceKind, "expo-video", message);
-  }
+  const onStatus = () => ({
+    playing: Boolean(player.playing),
+    buffering: player.status === "loading" || buffering,
+    ended: false,
+    positionMillis: Math.round((player.currentTime || 0) * 1000),
+    durationMillis: Math.round((player.duration || 0) * 1000)
+  });
 
-  const onStatus = () => {
-    const isBuffering = player.status === "loading";
-    setBuffering(isBuffering);
-    if (player.playing && !playedRef.current) {
-      playedRef.current = true;
-      clearStall();
-      logPlayer(sourceKind === "proxy" ? "proxy playback playing" : "direct playback playing", { id: video.id });
-    }
-    return {
-      playing: Boolean(player.playing),
-      buffering: isBuffering,
-      ended: false,
-      positionMillis: Math.round((player.currentTime || 0) * 1000),
-      durationMillis: Math.round((player.duration || 0) * 1000)
-    };
-  };
-
-  return { source, useProxy, streamError, buffering, onError, onStatus };
+  return { streamError, buffering, onStatus };
 }
 
 const DOWNLOAD_QUALITY_ORDER: Array<NovaDownloadFormat["quality"]> = ["4K", "1440p", "1080p", "720p", "480p", "360p", "M4A", "MP3"];
 
 function downloadFormatsFor(video: Video) {
-  const source = video.downloadsAllowed ? (video.formats || []).filter((format) => !format.requiresMerge && ["mp4", "m4a"].includes(format.ext)) : [];
+  const source = hasVerifiedDownload(video)
+    ? (video.formats || []).filter((format) => format.downloadUrl && !format.requiresMerge && ["mp4", "m4a", "mp3"].includes(format.ext))
+    : [];
   return [...source].sort((left, right) => {
     const leftKey = left.qualityLabel || left.quality;
     const rightKey = right.qualityLabel || right.quality;
@@ -408,10 +328,49 @@ function apiItemToVideo(item: NovaApiItem): Video {
     description: item.description || "Metadata loaded from the local media backend.",
     category: item.category,
     source: item.source,
+    sourceType: item.provider,
     url: item.url,
     formats: item.formats,
-    downloadsAllowed: item.downloadsAllowed
+    downloadAuthorization: item.downloadAuthorization
   };
+}
+
+function youtubeIdForVideo(video: Video) {
+  if (video.sourceType === "youtube" || video.source === "yt-dlp") {
+    if (/^[A-Za-z0-9_-]{11}$/.test(video.id)) return video.id;
+  }
+  if (!video.url) return null;
+  try {
+    const parsed = new URL(video.url);
+    const host = parsed.hostname.toLowerCase();
+    if (["youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"].includes(host)) {
+      const id = parsed.searchParams.get("v");
+      return id && /^[A-Za-z0-9_-]{11}$/.test(id) ? id : null;
+    }
+    if (["youtu.be", "www.youtu.be"].includes(host)) {
+      const id = parsed.pathname.split("/").filter(Boolean)[0];
+      return id && /^[A-Za-z0-9_-]{11}$/.test(id) ? id : null;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function hasVerifiedDownload(video: Video) {
+  if (youtubeIdForVideo(video)) return false;
+  const authorization = video.downloadAuthorization;
+  if (!authorization?.verified || !authorization.license.trim()) return false;
+  if (authorization.source !== "rss-podcast" && authorization.source !== "open-media") return false;
+  if (video.sourceType !== authorization.source) return false;
+  return (video.formats || []).some((format) => {
+    if (!format.downloadUrl || format.requiresMerge) return false;
+    try {
+      return new URL(format.downloadUrl).protocol === "https:";
+    } catch {
+      return false;
+    }
+  });
 }
 
 function publicMeta(...parts: Array<string | undefined>) {
@@ -440,7 +399,10 @@ export default function App() {
   const [miniPlayerTrack, setMiniPlayerTrack] = useState<Video | null>(null);
   const miniPlayerTrackRef = useRef<Video | null>(null);
   const [playbackMode, setPlaybackMode] = useState<PlaybackMode>("none");
+  const [youtubePlaying, setYoutubePlaying] = useState(false);
   const [pipActive, setPipActive] = useState(false);
+  const pipActiveRef = useRef(false);
+  const [videoMiniActive, setVideoMiniActive] = useState(false);
   const [audioProgress, setAudioProgress] = useState(0);
   const [audioPositionMillis, setAudioPositionMillis] = useState(0);
   const [audioDurationMillis, setAudioDurationMillis] = useState(0);
@@ -540,6 +502,15 @@ export default function App() {
         const metadata = task.metadata.downloadRecord as Download | undefined;
         const record = stored.find((item) => item.id === task.id) || metadata;
         if (!record) continue;
+        if (task.state !== "DONE" && !hasVerifiedDownload(record.video)) {
+          task.stop();
+          recovered.push({
+            ...record,
+            status: "failed",
+            error: "Transfer stopped: YouTube and unverified sources cannot be downloaded."
+          });
+          continue;
+        }
         if (task.state === "DONE") {
           const fileUri = record.fileUri.startsWith("file://") ? record.fileUri : `file://${record.fileUri}`;
           recovered.push({ ...record, fileUri, bytesWritten: task.bytesDownloaded, totalBytes: task.bytesTotal, progress: 100, status: "completed", video: { ...record.video, localFileUri: fileUri, localFileType: record.format.type } });
@@ -579,6 +550,12 @@ export default function App() {
     let cancelled = false;
     readAudioSession<Video>().then((session) => {
       if (cancelled || !session?.track) return;
+      const allowedAudio = (session.track.localFileType === "audio" && Boolean(session.track.localFileUri))
+        || (session.track.sourceType === "rss-podcast" && Boolean(session.track.audioUrl));
+      if (youtubeIdForVideo(session.track) || !allowedAudio) {
+        void clearAudioSession().catch(() => undefined);
+        return;
+      }
       currentPlaybackPositionRef.current = Math.max(0, session.positionMillis || 0);
       setCurrentPlaybackPositionMillis(currentPlaybackPositionRef.current);
       setAudioPositionMillis(currentPlaybackPositionRef.current);
@@ -751,10 +728,6 @@ export default function App() {
     setRecentTerms((items) => [clean, ...items.filter((item) => item.toLowerCase() !== clean.toLowerCase())].slice(0, 6));
   };
 
-  const playbackLookupId = (video: Video) => (
-    video.source === "yt-dlp" ? video.id : video.url?.includes("watch?v=") ? video.url : ""
-  );
-
   const setPlaybackModeNow = (mode: PlaybackMode) => {
     playbackModeRef.current = mode;
     setPlaybackMode(mode);
@@ -799,6 +772,7 @@ export default function App() {
   };
 
   const stopVideoSession = () => {
+    setYoutubePlaying(false);
     inlineVideoPlayer.pause();
     inlineVideoPlayer.replaceAsync(null).catch(() => undefined);
     setPlaybackResolving(false);
@@ -826,11 +800,29 @@ export default function App() {
   };
 
   const leaveDetails = () => {
-    // Details only leaves while audio is global or PiP has successfully taken ownership.
     setScreen("tabs");
   };
 
+  const updatePipActive = (active: boolean) => {
+    pipActiveRef.current = active;
+    setPipActive(active);
+  };
+
+  const fallBackToVideoMiniPlayer = () => {
+    updatePipActive(false);
+    setVideoMiniActive(true);
+    setScreen("tabs");
+  };
+
+  const openVideoMiniPlayer = () => {
+    setVideoMiniActive(false);
+    updatePipActive(false);
+    setScreen("details");
+  };
+
   const openDetails = (video: Video) => {
+    setVideoMiniActive(false);
+    setYoutubePlaying(false);
     videoRequestRef.current += 1;
     audioRequestRef.current += 1;
     setPlaybackModeNow("none");
@@ -847,7 +839,7 @@ export default function App() {
     setAudioError(null);
     setHistory((items) => [video.id, ...items.filter((id) => id !== video.id)].slice(0, 12));
     setScreen("details");
-    const lookupId = video.localFileUri ? "" : video.source === "yt-dlp" ? video.id : video.url?.includes("watch?v=") ? video.url : "";
+    const lookupId = video.localFileUri ? "" : youtubeIdForVideo(video) || "";
     if (!lookupId) {
       setDetailsLoading(false);
       return;
@@ -881,85 +873,36 @@ export default function App() {
   };
 
   const startPlayback = (video = selectedVideo, resumePositionMillis = currentPlaybackPositionRef.current) => {
+    setVideoMiniActive(false);
+    const youtubeId = youtubeIdForVideo(video);
+    if (youtubeId) {
+      hideMiniPlayer();
+      updateSharedPlaybackPosition(resumePositionMillis);
+      setPlaybackModeNow("video");
+      setYoutubePlaying(true);
+      videoRequestRef.current += 1;
+      audioRequestRef.current += 1;
+      setPlaybackResolving(false);
+      setPlaybackError(null);
+      setSelectedVideo({ ...video, id: youtubeId, sourceType: "youtube", streamUrl: undefined, streamHeaders: undefined, playbackKind: undefined });
+      return;
+    }
     if (video.localFileUri && video.localFileType === "video") {
       hideMiniPlayer();
       updateSharedPlaybackPosition(resumePositionMillis);
       setPlaybackModeNow("video");
+      setYoutubePlaying(false);
       audioRequestRef.current += 1;
       setPlaybackResolving(false);
       setPlaybackError(null);
-      setSelectedVideo({ ...video, streamUrl: video.localFileUri, playbackKind: "video", streamHeaders: undefined });
+      setSelectedVideo({ ...video, sourceType: "local", streamUrl: video.localFileUri, playbackKind: "video", streamHeaders: undefined });
       return;
     }
-    const lookupId = playbackLookupId(video);
-    if (!lookupId && !video.localFileUri) {
-      setPlaybackError(null);
-      return;
-    }
-
     hideMiniPlayer();
-    updateSharedPlaybackPosition(resumePositionMillis);
-    setPlaybackModeNow("video");
-    const requestId = ++videoRequestRef.current;
-    audioRequestRef.current += 1;
-    setSelectedVideo((current) => (
-      current.id === video.id
-        ? { ...current, streamUrl: undefined, streamHeaders: undefined, playbackKind: undefined }
-        : current
-    ));
-    setPlaybackResolving(true);
-    setPlaybackError(null);
-    setAudioError(null);
-    setAudioModeAsync({ playsInSilentMode: true, shouldPlayInBackground: true, interruptionMode: "doNotMix" }).catch(() => undefined);
-    logPlayer("resolve playback", { id: lookupId });
-    getPlayback(lookupId)
-      .then((playback) => {
-        if (playbackModeRef.current !== "video" || requestId !== videoRequestRef.current) return;
-        if (playback.streamType === "audio") {
-          logPlayer("video resolve returned audio-only", { id: playback.id || video.id });
-          setPlaybackError(PLAYBACK_FAIL_TEXT);
-          setSelectedVideo({
-            ...video,
-            id: playback.id || video.id,
-            title: playback.title || video.title,
-            channel: playback.channel || video.channel,
-            thumb: playback.thumbnail || video.thumb,
-            hero: playback.thumbnail || video.hero,
-            avatar: playback.thumbnail || video.avatar,
-            duration: playback.duration || video.duration,
-            url: playback.sourceUrl || playback.url || video.url,
-            source: "yt-dlp",
-            formats: playback.formats?.length ? playback.formats : video.formats
-          });
-          return;
-        }
-        const next: Video = {
-          ...video,
-          id: playback.id || video.id,
-          title: playback.title || video.title,
-          channel: playback.channel || video.channel,
-          thumb: playback.thumbnail || video.thumb,
-          hero: playback.thumbnail || video.hero,
-          avatar: playback.thumbnail || video.avatar,
-          duration: playback.duration || video.duration,
-          url: playback.sourceUrl || playback.url || video.url,
-          source: "yt-dlp",
-          streamUrl: playback.streamUrl,
-          playbackKind: "video",
-          streamHeaders: playback.headers,
-          formats: playback.formats?.length ? playback.formats : video.formats
-        };
-        logPlayer("playback resolved", { id: next.id, streamType: "video", hasHeaders: Boolean(next.streamHeaders) });
-        setSelectedVideo(next);
-      })
-      .catch((error) => {
-        if (playbackModeRef.current !== "video" || requestId !== videoRequestRef.current) return;
-        logPlayer("playback resolve failed", { id: lookupId, error: String(error?.message || error) });
-        setPlaybackError(PLAYBACK_FAIL_TEXT);
-      })
-      .finally(() => {
-        if (playbackModeRef.current === "video" && requestId === videoRequestRef.current) setPlaybackResolving(false);
-      });
+    setYoutubePlaying(false);
+    setPlaybackModeNow("none");
+    setPlaybackResolving(false);
+    setPlaybackError(PLAYBACK_FAIL_TEXT);
   };
 
   const toggleMiniAudio = () => {
@@ -988,11 +931,24 @@ export default function App() {
   };
 
   const playAudio = async (video = selectedVideo) => {
+    setVideoMiniActive(false);
+    const audioUri = video.localFileType === "audio"
+      ? video.localFileUri
+      : video.sourceType === "rss-podcast"
+        ? video.audioUrl
+        : undefined;
+    if (!audioUri) {
+      setAudioError(AUDIO_FAIL_TEXT);
+      return;
+    }
+
     let resumePositionMillis = currentPlaybackPositionRef.current;
     try {
-      resumePositionMillis = Math.round(inlineVideoPlayer.currentTime * 1000) || resumePositionMillis;
+      if (video.localFileType === "video") {
+        resumePositionMillis = Math.round(inlineVideoPlayer.currentTime * 1000) || resumePositionMillis;
+      }
     } catch {
-      // Preserve the latest shared position if the video stream is already unloading.
+      // Use the latest position reported by the active player.
     }
     updateSharedPlaybackPosition(resumePositionMillis);
     setPlaybackModeNow("audio");
@@ -1002,116 +958,61 @@ export default function App() {
     unloadAudio();
     setAudioError(null);
     setMiniPlayerTrack(video);
+    setAudioModeAsync({ playsInSilentMode: true, shouldPlayInBackground: true, interruptionMode: "doNotMix" }).catch(() => undefined);
 
-    const lookupId = playbackLookupId(video);
-    if (!lookupId) {
+    try {
+      let sound = createAudioPlayer({ uri: audioUri }, { updateInterval: 250 });
+      if (!(await waitForAudioPlayerReady(sound))) {
+        sound.remove();
+        throw new Error(AUDIO_FAIL_TEXT);
+      }
+      if (playbackModeRef.current !== "audio" || requestId !== audioRequestRef.current) {
+        sound.remove();
+        return;
+      }
+      soundRef.current = sound;
+      sound.addListener("playbackStatusUpdate", applyAudioStatus);
+      sound.setActiveForLockScreen(true, {
+        title: video.title,
+        artist: video.channel,
+        albumTitle: "NOVA",
+        artworkUrl: video.thumb
+      }, {
+        showSeekForward: true,
+        showSeekBackward: true,
+        showNextTrack: false,
+        showPreviousTrack: false,
+        seekForwardIntervalSeconds: 30,
+        seekBackwardIntervalSeconds: 30
+      });
+      if (resumePositionMillis > 0) {
+        await sound.seekTo(resumePositionMillis / 1000).catch((error) => {
+          logPlayer("audio resume seek failed", { id: video.id, error: String(error) });
+        });
+      }
+      sound.play();
+      setMiniAudioPlaying(true);
+      void writeAudioSession({
+        track: video,
+        positionMillis: resumePositionMillis,
+        durationMillis: Math.round((sound.currentStatus.duration || 0) * 1000)
+      }).catch(() => undefined);
+    } catch (error) {
+      if (playbackModeRef.current !== "audio" || requestId !== audioRequestRef.current) return;
       hideMiniPlayer();
       setPlaybackModeNow("none");
-      setAudioError(AUDIO_FAIL_TEXT);
-      return;
+      setAudioError(error instanceof Error ? error.message : AUDIO_FAIL_TEXT);
     }
-
-    setAudioModeAsync({ playsInSilentMode: true, shouldPlayInBackground: true, interruptionMode: "doNotMix" }).catch(() => undefined);
-    (video.localFileUri
-      ? Promise.resolve({
-        id: video.id,
-        title: video.title,
-        channel: video.channel,
-        thumbnail: video.thumb,
-        duration: video.duration,
-        streamUrl: video.localFileUri,
-        streamType: "audio" as const,
-        headers: undefined,
-        sourceUrl: video.url,
-        formats: video.formats
-      })
-      : getAudioPlayback(lookupId))
-      .catch(() => {
-        if (!video.streamUrl) throw new Error(AUDIO_FAIL_TEXT);
-        return {
-          id: video.id,
-          title: video.title,
-          channel: video.channel,
-          thumbnail: video.thumb,
-          duration: video.duration,
-          streamUrl: video.streamUrl,
-          streamType: "audio" as const,
-          headers: video.streamHeaders,
-          sourceUrl: video.url,
-          formats: video.formats
-        };
-      })
-      .then(async (playback) => {
-        if (playbackModeRef.current !== "audio" || requestId !== audioRequestRef.current) return;
-        const next: Video = {
-          ...video,
-          id: playback.id || video.id,
-          title: playback.title || video.title,
-          channel: playback.channel || video.channel,
-          thumb: playback.thumbnail || video.thumb,
-          hero: playback.thumbnail || video.hero,
-          avatar: playback.thumbnail || video.avatar,
-          duration: playback.duration || video.duration,
-          url: playback.sourceUrl || video.url,
-          source: "yt-dlp",
-          formats: playback.formats?.length ? playback.formats : video.formats
-        };
-        unloadAudio();
-        if (playbackModeRef.current !== "audio" || requestId !== audioRequestRef.current) return;
-        let sound = createAudioPlayer({ uri: playback.streamUrl, headers: playback.headers }, { updateInterval: 250 });
-        if (!(await waitForAudioPlayerReady(sound))) {
-          sound.remove();
-          sound = createAudioPlayer({ uri: getStreamProxyUrl(next.id, { mode: "audio" }) }, { updateInterval: 250 });
-        }
-        if (!(await waitForAudioPlayerReady(sound))) {
-          sound.remove();
-          throw new Error(AUDIO_FAIL_TEXT);
-        }
-        if (playbackModeRef.current !== "audio" || requestId !== audioRequestRef.current) {
-          sound.remove();
-          return;
-        }
-        soundRef.current = sound;
-        sound.addListener("playbackStatusUpdate", applyAudioStatus);
-        sound.setActiveForLockScreen(true, {
-          title: next.title,
-          artist: next.channel,
-          albumTitle: "NOVA",
-          artworkUrl: next.thumb
-        }, {
-          showSeekForward: true,
-          showSeekBackward: true,
-          showNextTrack: false,
-          showPreviousTrack: false,
-          seekForwardIntervalSeconds: 30,
-          seekBackwardIntervalSeconds: 30
-        });
-        if (resumePositionMillis > 0) {
-          await sound.seekTo(resumePositionMillis / 1000).catch((error) => {
-            logPlayer("audio resume seek failed", { id: next.id, error: String(error) });
-          });
-        }
-        sound.play();
-        setMiniPlayerTrack(next);
-        setMiniAudioPlaying(true);
-        const persistedTrack = { ...next, streamUrl: undefined, streamHeaders: undefined, playbackKind: undefined };
-        void writeAudioSession({
-          track: persistedTrack,
-          positionMillis: resumePositionMillis,
-          durationMillis: Math.round((sound.currentStatus.duration || 0) * 1000)
-        }).catch(() => undefined);
-      })
-      .catch(() => {
-        if (playbackModeRef.current !== "audio" || requestId !== audioRequestRef.current) return;
-        hideMiniPlayer();
-        setPlaybackModeNow("none");
-        setAudioError(AUDIO_FAIL_TEXT);
-      });
   };
 
   const returnToVideoFromMiniPlayer = async () => {
     const track = miniPlayerTrack;
     if (!track) return;
+    if (track.sourceType === "rss-podcast" || track.localFileType === "audio") {
+      setSelectedVideo(track);
+      setScreen("details");
+      return;
+    }
 
     let resumePositionMillis = currentPlaybackPositionRef.current;
     try {
@@ -1145,8 +1046,8 @@ export default function App() {
   const visibleMiniPlayer = playbackMode === "audio" ? miniPlayerTrack : null;
 
   const startDownload = async (video: Video, format: NovaDownloadFormat) => {
-    if (!video.downloadsAllowed || video.source !== "yt-dlp") {
-      throw new Error("Downloads are enabled only for items with verified rights.");
+    if (!hasVerifiedDownload(video) || !downloadFormatsFor(video).some((item) => item.formatId === format.formatId)) {
+      throw new Error("Downloads are available only for non-YouTube sources with verified rights.");
     }
     const id = `${video.id}-${format.formatId}`;
     const existing = downloads.find((item) => item.id === id);
@@ -1167,7 +1068,7 @@ export default function App() {
     setDownloads((rows) => [record, ...rows.filter((row) => row.id !== id)]);
     const task = createDownloadTask({
       id,
-      url: getDownloadUrl(video.id, format.formatId),
+      url: format.downloadUrl as string,
       destination: `${directories.documents}/${filename}`,
       maxRedirects: 3,
       metadata: { downloadRecord: record }
@@ -1188,6 +1089,16 @@ export default function App() {
   };
 
   const resumeDownload = (item: Download) => {
+    if (!hasVerifiedDownload(item.video)) {
+      downloadTasksRef.current.get(item.id)?.stop();
+      downloadTasksRef.current.delete(item.id);
+      setDownloads((rows) => rows.map((row) => row.id === item.id ? {
+        ...row,
+        status: "failed",
+        error: "Downloads require a verified non-YouTube source license."
+      } : row));
+      return;
+    }
     const task = downloadTasksRef.current.get(item.id);
     if (task) {
       task.resume().catch((error) => setDownloads((rows) => rows.map((row) => row.id === item.id ? { ...row, error: String(error) } : row)));
@@ -1239,15 +1150,22 @@ export default function App() {
       onActions={() => setShowActions(true)}
       onOpenSuggestion={openDetails}
       playbackMode={playbackMode}
+      youtubePlaying={youtubePlaying}
+      onYoutubePlayingChange={setYoutubePlaying}
       videoPlayer={inlineVideoPlayer}
       resumePositionMillis={currentPlaybackPositionMillis}
       onPlaybackPositionChange={updateSharedPlaybackPosition}
       hasMiniPlayer={Boolean(visibleMiniPlayer)}
-      hostVisible={screen === "details" || pipActive}
+      compactVideo={videoMiniActive}
+      onPiPUnavailable={fallBackToVideoMiniPlayer}
+      onOpenCompactVideo={openVideoMiniPlayer}
+      hostVisible={screen === "details" || pipActive || videoMiniActive}
       screenActive={screen === "details"}
-      onPiPStart={() => setPipActive(true)}
+      onPiPStart={() => updatePipActive(true)}
       onPiPStop={() => {
-        setPipActive(false);
+        if (!pipActiveRef.current) return;
+        updatePipActive(false);
+        setVideoMiniActive(false);
         setScreen("details");
       }}
     />
@@ -1270,10 +1188,17 @@ export default function App() {
     <VideoPlayerScreen
       video={selectedVideo}
       videoPlayer={inlineVideoPlayer}
+      youtubePlaying={youtubePlaying}
+      resumePositionMillis={currentPlaybackPositionMillis}
+      onYoutubePlayingChange={setYoutubePlaying}
+      onPlaybackPositionChange={updateSharedPlaybackPosition}
       onBack={leaveDetails}
-      onPiPStart={() => setPipActive(true)}
+      onPiPUnavailable={fallBackToVideoMiniPlayer}
+      onPiPStart={() => updatePipActive(true)}
       onPiPStop={() => {
-        setPipActive(false);
+        if (!pipActiveRef.current) return;
+        updatePipActive(false);
+        setVideoMiniActive(false);
         setScreen("details");
       }}
       onAudio={() => {
@@ -1327,8 +1252,8 @@ export default function App() {
       <View style={styles.app}>
         <StatusBar style="light" />
         <View
-          pointerEvents={screen === "details" ? "auto" : "none"}
-          style={screen === "details" ? styles.detailsHost : pipActive ? styles.pipHost : styles.inactiveDetailsHost}
+          pointerEvents={screen === "details" || videoMiniActive ? "auto" : "none"}
+          style={screen === "details" ? styles.detailsHost : videoMiniActive ? (youtubeIdForVideo(selectedVideo) ? styles.youtubeMiniHost : styles.videoMiniHost) : pipActive ? styles.pipHost : styles.inactiveDetailsHost}
         >
           {detailsContent}
         </View>
@@ -1642,10 +1567,15 @@ function DetailsScreen({
   onActions,
   onOpenSuggestion,
   playbackMode,
+  youtubePlaying,
+  onYoutubePlayingChange,
   videoPlayer,
   resumePositionMillis,
   onPlaybackPositionChange,
   hasMiniPlayer,
+  compactVideo,
+  onPiPUnavailable,
+  onOpenCompactVideo,
   hostVisible,
   screenActive,
   onPiPStart,
@@ -1671,23 +1601,32 @@ function DetailsScreen({
   onActions: () => void;
   onOpenSuggestion: (video: Video) => void;
   playbackMode: PlaybackMode;
+  youtubePlaying: boolean;
+  onYoutubePlayingChange: (playing: boolean) => void;
   videoPlayer: VideoPlayer;
   resumePositionMillis: number;
   onPlaybackPositionChange: (positionMillis: number) => void;
   hasMiniPlayer: boolean;
+  compactVideo: boolean;
+  onPiPUnavailable: () => void;
+  onOpenCompactVideo: () => void;
   hostVisible: boolean;
   screenActive: boolean;
   onPiPStart: () => void;
   onPiPStop: () => void;
 }) {
   const insets = useSafeAreaInsets();
+  const { width: windowWidth } = useWindowDimensions();
   const videoViewRef = useRef<VideoView>(null);
+  const youtubeRef = useRef<YouTubeEmbedHandle>(null);
   const hideTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const playingRef = useRef(false);
   const resumeAppliedRef = useRef(false);
   const [showFormats, setShowFormats] = useState(false);
   const [downloadNotice, setDownloadNotice] = useState<string | null>(null);
   const [pipUnavailable, setPipUnavailable] = useState(false);
+  const [youtubeError, setYoutubeError] = useState<string | null>(null);
+  const [youtubeBufferingState, setYoutubeBufferingState] = useState(false);
   const [overlayVisible, setOverlayVisible] = useState(true);
   const [isPlaying, setIsPlaying] = useState(false);
   const [hasStarted, setHasStarted] = useState(false);
@@ -1697,22 +1636,67 @@ function DetailsScreen({
   const { streamError, buffering, onStatus } = useInlineStream(video, videoPlayer);
   const formats = downloadFormatsFor(video);
   const videoMode = playbackMode === "video";
-  const hasStream = Boolean(video.streamUrl);
-  const playerError = videoMode ? streamError || playbackError : null;
-  const inlineVideo = videoMode && hasStream && video.playbackKind === "video" && !playerError;
-  const showLoading = videoMode && (resolving || (inlineVideo && buffering));
-  const showPlaybackControls = inlineVideo && !showLoading && !playerError && overlayVisible;
-  const showProgress = hasStarted && !hasEnded && !showLoading && !playerError && (!isPlaying || overlayVisible);
+  const youtubeId = youtubeIdForVideo(video);
+  const isYoutubeVideo = Boolean(youtubeId);
+  const hasStream = Boolean(video.streamUrl) && video.playbackKind === "video";
+  const playerError = videoMode ? streamError || youtubeError || playbackError : null;
+  const inlineVideo = videoMode && (hasStream || isYoutubeVideo) && !playerError;
+  const youtubeBuffering = isYoutubeVideo && (youtubeBufferingState || (youtubePlaying && !isPlaying));
+  const showLoading = videoMode && (resolving || (inlineVideo && (buffering || youtubeBuffering)));
+  const showPlaybackControls = !isYoutubeVideo && !compactVideo && inlineVideo && !showLoading && !playerError && overlayVisible;
+  const showProgress = !isYoutubeVideo && !compactVideo && hasStarted && !hasEnded && !showLoading && !playerError && (!isPlaying || overlayVisible);
   const showSeekControls = showPlaybackControls && hasStarted;
-  const showPlayerChrome = showPlaybackControls && hasStarted;
+  const showPlayerChrome = !compactVideo && inlineVideo && hasStarted && !showLoading && !playerError && overlayVisible;
+  const showYoutubeSeekControls = isYoutubeVideo && !compactVideo && inlineVideo && hasStarted && !showLoading && !playerError && overlayVisible;
+
+  const handleYoutubeStateChange = (state: PLAYER_STATES) => {
+    const playing = state === PLAYER_STATES.PLAYING;
+    const ended = state === PLAYER_STATES.ENDED;
+    const loading = state === PLAYER_STATES.BUFFERING || state === PLAYER_STATES.UNSTARTED;
+    setIsPlaying(playing);
+    setHasStarted((started) => started || playing || state === PLAYER_STATES.PAUSED || ended);
+    setHasEnded(ended);
+    if (loading) {
+      setYoutubeBufferingState(true);
+      playingRef.current = false;
+      setOverlayVisible(true);
+      clearHideTimer();
+    } else if (playing) {
+      setYoutubeBufferingState(false);
+      onYoutubePlayingChange(true);
+      const justStarted = !playingRef.current;
+      playingRef.current = true;
+      if (justStarted) setOverlayVisible(true);
+      scheduleHide();
+    } else {
+      setYoutubeBufferingState(false);
+      if (ended || state === PLAYER_STATES.PAUSED) onYoutubePlayingChange(false);
+      playingRef.current = false;
+      setOverlayVisible(true);
+      clearHideTimer();
+    }
+  };
+
+  const handleYoutubePosition = (position: number, duration: number) => {
+    setPositionMillis(position);
+    setDurationMillis(duration);
+    onPlaybackPositionChange(position);
+  };
 
   const handleDetailsBack = useCallback(async () => {
     if (!videoMode) {
       onBack();
       return;
     }
-    if (!hasStarted || videoPlayer.status !== "readyToPlay" || !isPictureInPictureSupported()) {
+    if (isYoutubeVideo || !hasStarted || videoPlayer.status !== "readyToPlay" || !isPictureInPictureSupported()) {
+      logPlayer("PiP unavailable; switching to NOVA video mini-player", {
+        id: video.id,
+        status: videoPlayer.status,
+        hasStarted,
+        supported: isYoutubeVideo ? false : isPictureInPictureSupported()
+      });
       setPipUnavailable(true);
+      onPiPUnavailable();
       return;
     }
     try {
@@ -1723,10 +1707,11 @@ function DetailsScreen({
       onPiPStart();
       onBack();
     } catch (error) {
-      logPlayer("PiP unavailable; keeping playback in Details", { id: video.id, error: String(error) });
+      logPlayer("PiP unavailable; switching to NOVA video mini-player", { id: video.id, error: String(error) });
       setPipUnavailable(true);
+      onPiPUnavailable();
     }
-  }, [videoMode, onBack, hasStarted, videoPlayer, onPiPStart, video.id]);
+  }, [videoMode, onBack, hasStarted, videoPlayer, onPiPStart, onPiPUnavailable, video.id, isYoutubeVideo]);
   const detailsBackHandlerRef = useRef(handleDetailsBack);
   useEffect(() => {
     detailsBackHandlerRef.current = handleDetailsBack;
@@ -1824,6 +1809,8 @@ function DetailsScreen({
     setShowFormats(false);
     setDownloadNotice(null);
     setPipUnavailable(false);
+    setYoutubeError(null);
+    setYoutubeBufferingState(false);
     setOverlayVisible(true);
     setIsPlaying(false);
     setHasStarted(false);
@@ -1857,6 +1844,13 @@ function DetailsScreen({
       ? Math.max(0, positionMillis + offsetMillis)
       : Math.min(durationMillis, positionMillis + offsetMillis);
     try {
+      if (isYoutubeVideo) {
+        youtubeRef.current?.seekTo(targetPosition);
+        setPositionMillis(targetPosition);
+        onPlaybackPositionChange(targetPosition);
+        revealOverlay();
+        return;
+      }
       videoPlayer.currentTime = targetPosition / 1000;
       setPositionMillis(targetPosition);
       onPlaybackPositionChange(targetPosition);
@@ -1869,20 +1863,38 @@ function DetailsScreen({
   const progress = durationMillis > 0 ? Math.min(100, Math.max(0, (positionMillis / durationMillis) * 100)) : 0;
 
   return (
-    <SafeAreaView style={styles.safe} edges={["left", "right", "bottom"]}>
+    <SafeAreaView style={[styles.safe, compactVideo ? styles.compactDetailsSafe : null]} edges={compactVideo ? [] : ["left", "right", "bottom"]}>
       <ScrollView
-        style={styles.detailScreen}
-        contentContainerStyle={[styles.detailScrollContent, hasMiniPlayer ? styles.detailScrollWithMini : null]}
+        style={[styles.detailScreen, compactVideo ? styles.compactDetailScreen : null]}
+        contentContainerStyle={[styles.detailScrollContent, hasMiniPlayer && !compactVideo ? styles.detailScrollWithMini : null, compactVideo ? styles.compactDetailContent : null]}
         showsVerticalScrollIndicator={false}
+        scrollEnabled={!compactVideo}
         scrollEventThrottle={16}
         onScroll={({ nativeEvent }) => {
           const { layoutMeasurement, contentOffset, contentSize } = nativeEvent;
           if (layoutMeasurement.height + contentOffset.y >= contentSize.height - 280) onLoadMore();
         }}
       >
-        <View style={[styles.inlinePlayer, { paddingTop: insets.top }]}>
-          <View style={styles.inlineStage}>
-        {inlineVideo && hostVisible ? (
+        <View style={[styles.inlinePlayer, compactVideo ? styles.compactInlinePlayer : { paddingTop: insets.top }]}>
+          <View style={[styles.inlineStage, compactVideo && isYoutubeVideo ? styles.youtubeMiniStage : null]}>
+            {inlineVideo && isYoutubeVideo && hostVisible && youtubeId ? (
+              <YouTubeEmbed
+                ref={youtubeRef}
+                videoId={youtubeId}
+                playing={youtubePlaying}
+                startPositionMillis={resumePositionMillis}
+                width={compactVideo ? 230 : windowWidth}
+                height={compactVideo ? 230 : Math.round(windowWidth * 9 / 16)}
+                style={compactVideo ? styles.youtubeMiniFrame : StyleSheet.absoluteFill}
+                onStateChange={handleYoutubeStateChange}
+                onPositionChange={handleYoutubePosition}
+                onError={(message) => {
+                  onYoutubePlayingChange(false);
+                  setIsPlaying(false);
+                  setYoutubeError(message);
+                }}
+              />
+            ) : inlineVideo && !isYoutubeVideo && hostVisible ? (
               <VideoView
                 ref={videoViewRef}
                 player={videoPlayer}
@@ -1894,7 +1906,7 @@ function DetailsScreen({
                 onPictureInPictureStart={onPiPStart}
                 onPictureInPictureStop={onPiPStop}
               />
-            ) : (
+            ) : !inlineVideo || !hostVisible ? (
               <ImageBackground source={{ uri: video.thumb || video.hero }} style={StyleSheet.absoluteFill} imageStyle={styles.inlinePoster}>
                 <View style={styles.inlineScrim} />
                 {pipUnavailable ? (
@@ -1907,7 +1919,7 @@ function DetailsScreen({
                 ) : playerError ? (
                   <View style={styles.inlinePlayHit}>
                     <Text style={styles.inlinePlayerStatus}>{playerError}</Text>
-                    <Pressable style={styles.inlineRetryButton} onPress={onPlay}>
+                    <Pressable style={styles.inlineRetryButton} onPress={() => { setYoutubeError(null); onPlay(); }}>
                       <Text style={styles.inlineRetryText}>Retry</Text>
                     </Pressable>
                   </View>
@@ -1924,7 +1936,20 @@ function DetailsScreen({
                 )}
                 {!(videoMode && resolving) && !playerError ? <DurationBadge duration={video.duration} /> : null}
               </ImageBackground>
-            )}
+              ) : null}
+            {compactVideo ? (
+              <Pressable
+                style={styles.compactVideoTap}
+                onPress={onOpenCompactVideo}
+                accessibilityRole="button"
+                accessibilityLabel={`Return to ${video.title}`}
+              >
+                <View style={styles.compactVideoLabel} pointerEvents="none">
+                  <Ionicons name="expand-outline" size={13} color={theme.text} />
+                  <Text numberOfLines={1} style={styles.compactVideoLabelText}>Mini video · Tap to return</Text>
+                </View>
+              </Pressable>
+            ) : null}
             {showLoading ? (
               <View style={[styles.inlinePlayHit, styles.inlineLoadingOverlay]} pointerEvents="none">
                 <ActivityIndicator size="large" color={theme.primary2} />
@@ -1977,6 +2002,27 @@ function DetailsScreen({
                 </View>
               </Pressable>
             ) : null}
+            {showYoutubeSeekControls ? (
+              <View style={styles.inlinePlaybackCluster}>
+                <PlayerGlassButton
+                  icon="play-back"
+                  badge="30"
+                  size={48}
+                  iconSize={20}
+                  accessibilityLabel="Back 30 seconds"
+                  onPress={() => seekInlineVideo(-30000)}
+                />
+                <PlayerGlassButton
+                  icon="play-forward"
+                  badge="30"
+                  size={48}
+                  iconSize={20}
+                  accessibilityLabel="Forward 30 seconds"
+                  disabled={durationMillis <= 0}
+                  onPress={() => seekInlineVideo(30000)}
+                />
+              </View>
+            ) : null}
             {showProgress ? (
               <View style={styles.inlineProgressWrap} pointerEvents="none">
                 <ProgressBar value={progress} />
@@ -2000,7 +2046,7 @@ function DetailsScreen({
             ) : null}
           </View>
         </View>
-        <View style={styles.detailBody}>
+        {!compactVideo ? <View style={styles.detailBody}>
           {pipUnavailable && inlineVideo ? <InlineStatus icon="alert-circle-outline" text="Picture in Picture is unavailable. Playback is still active here." /> : null}
           {loading && <InlineStatus icon="sync-outline" text="Loading video details..." />}
           {audioError ? <InlineStatus icon="alert-circle-outline" text={audioError} /> : null}
@@ -2016,8 +2062,10 @@ function DetailsScreen({
           <View style={styles.secondaryActions}>
             <RoundAction icon={isFavorite ? "heart" : "heart-outline"} label="Like" active={isFavorite} onPress={onFavorite} />
             <RoundAction icon="share-social-outline" label="Share" />
-            <RoundAction icon="musical-notes-outline" label="Audio" onPress={onAudio} />
-            <RoundAction icon="download-outline" label="Download" onPress={() => setShowFormats(true)} />
+            {(video.sourceType === "rss-podcast" && video.audioUrl || video.localFileType === "audio" && video.localFileUri) ? (
+              <RoundAction icon="musical-notes-outline" label="Audio" onPress={onAudio} />
+            ) : null}
+            {formats.length > 0 ? <RoundAction icon="download-outline" label="Download" onPress={() => setShowFormats(true)} /> : null}
             <RoundAction icon="ellipsis-horizontal" label="More" onPress={onActions} />
           </View>
           <Text style={styles.screenTitleSmall}>Up next</Text>
@@ -2031,14 +2079,14 @@ function DetailsScreen({
           {!upNextLoading && !upNextLoadingMore && !upNextHasMore && upNext.length > 0 ? (
             <Text style={styles.upNextEnd}>No more suggestions</Text>
           ) : null}
-        </View>
+        </View> : null}
       </ScrollView>
       <Modal visible={showFormats} transparent animationType="slide" onRequestClose={() => setShowFormats(false)}>
         <Pressable style={styles.sheetBackdrop} onPress={() => setShowFormats(false)}>
           <Pressable style={styles.formatSheet} onPress={() => undefined}>
             <View style={styles.sheetHandle} />
             <Text style={styles.sheetTitle}>Download</Text>
-            <Text style={styles.sheetCopy}>{video.downloadsAllowed ? "Choose a format to save for offline playback." : "Downloads are available only for items NOVA is explicitly authorized to store."}</Text>
+            <Text style={styles.sheetCopy}>Choose a format to save from this explicitly authorized source.</Text>
             {formats.length === 0 ? <InlineStatus icon="lock-closed-outline" text="No authorized downloadable formats for this item." /> : null}
             {formats.map((format) => (
               <Pressable
@@ -2077,37 +2125,59 @@ function DetailsScreen({
 function VideoPlayerScreen({
   video,
   videoPlayer,
+  youtubePlaying,
+  resumePositionMillis,
+  onYoutubePlayingChange,
+  onPlaybackPositionChange,
   onBack,
+  onPiPUnavailable,
   onPiPStart,
   onPiPStop,
   onAudio
 }: {
   video: Video;
   videoPlayer: VideoPlayer;
+  youtubePlaying: boolean;
+  resumePositionMillis: number;
+  onYoutubePlayingChange: (playing: boolean) => void;
+  onPlaybackPositionChange: (positionMillis: number) => void;
   onBack: () => void;
+  onPiPUnavailable: () => void;
   onPiPStart: () => void;
   onPiPStop: () => void;
   onAudio: () => void;
 }) {
+  const { width: windowWidth, height: windowHeight } = useWindowDimensions();
   const videoViewRef = useRef<VideoView>(null);
   const [pipUnavailable, setPipUnavailable] = useState(false);
+  const youtubeId = youtubeIdForVideo(video);
+  const isYoutubeVideo = Boolean(youtubeId);
   const hasStream = Boolean(video.streamUrl) && video.playbackKind === "video";
   const { streamError, buffering } = useInlineStream(video, videoPlayer);
 
   const requestBack = useCallback(async () => {
-    if (!hasStream || videoPlayer.status !== "readyToPlay" || !isPictureInPictureSupported()) {
+    if (isYoutubeVideo || !hasStream || videoPlayer.status !== "readyToPlay" || !isPictureInPictureSupported()) {
       setPipUnavailable(true);
+      logPlayer("fullscreen PiP unavailable; switching to NOVA video mini-player", {
+        id: video.id,
+        status: videoPlayer.status,
+        supported: isYoutubeVideo ? false : isPictureInPictureSupported()
+      });
+      onPiPUnavailable();
       return;
     }
     try {
-      await videoViewRef.current?.startPictureInPicture();
+      const view = videoViewRef.current;
+      if (!view) throw new Error("The fullscreen video surface is not mounted");
+      await view.startPictureInPicture();
       onPiPStart();
       onBack();
     } catch (error) {
       logPlayer("fullscreen PiP unavailable; keeping playback", { id: video.id, error: String(error) });
       setPipUnavailable(true);
+      onPiPUnavailable();
     }
-  }, [hasStream, videoPlayer, onPiPStart, onBack, video.id]);
+  }, [hasStream, isYoutubeVideo, videoPlayer, onPiPStart, onBack, onPiPUnavailable, video.id]);
   const fullscreenBackHandlerRef = useRef(requestBack);
   useEffect(() => {
     fullscreenBackHandlerRef.current = requestBack;
@@ -2124,7 +2194,22 @@ function VideoPlayerScreen({
   return (
     <SafeAreaView style={styles.playerSafe} edges={["left", "right", "bottom"]}>
       <View style={styles.fullPlayer}>
-        {hasStream && !streamError ? (
+        {isYoutubeVideo && youtubeId ? (
+          <YouTubeEmbed
+            videoId={youtubeId}
+            playing={youtubePlaying}
+            startPositionMillis={resumePositionMillis}
+            width={windowWidth}
+            height={Math.min(windowHeight, Math.round(windowWidth * 9 / 16))}
+            style={styles.fullYoutubeFrame}
+            onStateChange={(state) => {
+              if (state === PLAYER_STATES.PLAYING) onYoutubePlayingChange(true);
+              else if (state === PLAYER_STATES.PAUSED || state === PLAYER_STATES.ENDED) onYoutubePlayingChange(false);
+            }}
+            onPositionChange={(position) => onPlaybackPositionChange(position)}
+            onError={() => onYoutubePlayingChange(false)}
+          />
+        ) : hasStream && !streamError ? (
           <VideoView
             ref={videoViewRef}
             player={videoPlayer}
@@ -2712,6 +2797,42 @@ const styles = StyleSheet.create({
   detailsHost: {
     flex: 1
   },
+  videoMiniHost: {
+    position: "absolute",
+    right: 14,
+    bottom: 76,
+    width: 190,
+    height: 107,
+    zIndex: 30,
+    elevation: 30,
+    borderRadius: 14,
+    overflow: "hidden",
+    borderWidth: 1,
+    borderColor: "rgba(255,255,255,0.24)",
+    backgroundColor: "#000",
+    shadowColor: "#000",
+    shadowOpacity: 0.4,
+    shadowRadius: 14,
+    shadowOffset: { width: 0, height: 6 }
+  },
+  youtubeMiniHost: {
+    position: "absolute",
+    right: 14,
+    bottom: 76,
+    width: 230,
+    height: 230,
+    zIndex: 30,
+    elevation: 30,
+    borderRadius: 14,
+    overflow: "hidden",
+    borderWidth: 1,
+    borderColor: "rgba(255,255,255,0.24)",
+    backgroundColor: "#000",
+    shadowColor: "#000",
+    shadowOpacity: 0.4,
+    shadowRadius: 14,
+    shadowOffset: { width: 0, height: 6 }
+  },
   pipHost: {
     ...StyleSheet.absoluteFill,
     opacity: 0,
@@ -2725,6 +2846,9 @@ const styles = StyleSheet.create({
   safe: {
     flex: 1,
     backgroundColor: theme.bg
+  },
+  compactDetailsSafe: {
+    backgroundColor: "transparent"
   },
   main: {
     flex: 1
@@ -3202,8 +3326,14 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: theme.bg
   },
+  compactDetailScreen: {
+    backgroundColor: "transparent"
+  },
   detailScrollContent: {
     paddingBottom: 28
+  },
+  compactDetailContent: {
+    paddingBottom: 0
   },
   detailScrollWithMini: {
     paddingBottom: 108
@@ -3211,12 +3341,48 @@ const styles = StyleSheet.create({
   inlinePlayer: {
     backgroundColor: "#000"
   },
+  compactInlinePlayer: {
+    width: "100%",
+    paddingTop: 0,
+    backgroundColor: "transparent"
+  },
   inlineStage: {
     width: "100%",
     aspectRatio: 16 / 9,
     backgroundColor: "#000",
     overflow: "hidden",
     justifyContent: "center"
+  },
+  youtubeMiniStage: {
+    aspectRatio: 1
+  },
+  youtubeMiniFrame: {
+    alignSelf: "center"
+  },
+  compactVideoTap: {
+    ...StyleSheet.absoluteFill,
+    zIndex: 5,
+    justifyContent: "flex-end",
+    alignItems: "flex-start",
+    padding: 6
+  },
+  compactVideoLabel: {
+    maxWidth: "100%",
+    height: 25,
+    borderRadius: 12,
+    paddingHorizontal: 8,
+    gap: 5,
+    flexDirection: "row",
+    alignItems: "center",
+    backgroundColor: "rgba(10,10,14,0.72)",
+    borderWidth: 1,
+    borderColor: "rgba(255,255,255,0.16)"
+  },
+  compactVideoLabelText: {
+    color: theme.text,
+    fontSize: 10,
+    fontWeight: "600",
+    flexShrink: 1
   },
   inlinePoster: {
     resizeMode: "cover"
@@ -3542,6 +3708,9 @@ const styles = StyleSheet.create({
     flex: 1,
     justifyContent: "center",
     backgroundColor: "#000"
+  },
+  fullYoutubeFrame: {
+    alignSelf: "center"
   },
   playerError: {
     ...StyleSheet.absoluteFill,

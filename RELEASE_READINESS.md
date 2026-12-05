@@ -10,7 +10,7 @@ Audit date: 2026-11-03
 - EAS preview and production build profiles, a manual internal-store release workflow, and a GitHub quality workflow are present.
 - `expo-av` has been removed. Shared audio/video playback now uses the maintained `expo-audio` and `expo-video` modules.
 - Background audio, lock-screen controls, iOS Picture in Picture, and a persistent global audio mini-player are configured. A native iOS simulator preview build is in progress; Expo Go cannot validate these native capabilities.
-- Downloads now use native background tasks with pause/resume, persisted task metadata, and local-file playback. The API returns downloadable formats only for IDs explicitly added to `NOVA_DOWNLOAD_ALLOWLIST`; the list is empty by default, so no third-party item is currently authorized or downloadable.
+- YouTube playback now uses the embedded YouTube IFrame player; yt-dlp is metadata-only. YouTube stream extraction, proxy, and download routes were removed. Download controls require a verified non-YouTube license and direct HTTPS media URL; no such source is currently wired into the app.
 - The backend responds at `/health`; a live yt-dlp request to `/api/trending?category=music&region=MA` returned normalized real music results during this audit.
 - No public HTTPS backend URL or linked Railway project is configured. Railway CLI authentication is expired.
 - No Apple App Store Connect / Google Play app records or store signing credentials are configured in EAS.
@@ -29,7 +29,7 @@ The backend's current rate limiting and cache state are process-local; use share
 - Added a Dockerfile and Railway health/restart configuration for the backend; added Helmet, request limits, CORS origin restrictions, input validation, and production-safe error responses.
 - Added backend Node dependencies and lockfile. `npm audit --prefix backend` should be used for backend dependency review; the root audit reports 11 moderate advisories in Expo's tooling tree and its automated fix would require a breaking Expo downgrade.
 - Added an ESLint flat config, root lint/test scripts, and six backend smoke/security tests; CI now runs lint and tests.
-- Added rights-gated download streaming, persistent download/playback manifests, Android foreground-service permissions, and native background downloader integration.
+- Added persistent download/playback manifests, Android foreground-service permissions, and native background downloader integration; new download tasks are now limited in-app to verified non-YouTube direct media sources.
 - Added the `release:check` script and this readiness report.
 
 ## Validation performed
@@ -57,8 +57,8 @@ The backend's current rate limiting and cache state are process-local; use share
 2. **Production API:** deploy the backend and provide its stable HTTPS URL. The local `.env` URL is not suitable for a store build.
 3. **Store access:** create the App Store Connect and Play Console records, then configure Apple distribution credentials and a Google Play service account in EAS. Keep all credentials in vendor secret stores, not Git.
 4. **Store assets and declarations:** supply the app icon and launch artwork, privacy policy/support URLs, listing copy, screenshots, and accurate privacy/data disclosures. No app icon or store listing assets are present.
-5. **Authorized download validation:** the allowlist is empty by default and no rights-cleared test asset was provided. The download UI/API and native task path are implemented, but an authorized end-to-end file transfer has not been exercised. Do not populate the allowlist until NOVA has documented rights for each item.
-6. **Content rights and platform policy:** NOVA extracts and streams third-party YouTube media using yt-dlp. Apple requires authorization for third-party content and warns that streaming/downloading can violate service terms; YouTube's terms restrict downloading and other use outside the service's permitted methods. Get documented rights and policy approval before store submission; otherwise use an authorized playback method and remove unauthorized stream extraction. [Apple App Review Guidelines 5.2](https://developer.apple.com/app-store/review/guidelines/), [YouTube Terms](https://uk.youtube.com/t/terms).
+5. **Authorized download validation:** no rights-cleared non-YouTube test source is configured, so an authorized end-to-end transfer has not been exercised. Keep download controls hidden until a source provides explicit rights and a direct media URL.
+6. **Content rights and platform policy:** YouTube playback now uses its embedded IFrame player and yt-dlp is limited to metadata. YouTube downloads and audio extraction are disabled, including for Creative Commons videos. Continue validating use against [Apple App Review Guidelines 5.2](https://developer.apple.com/app-store/review/guidelines/) and [YouTube Terms](https://uk.youtube.com/t/terms).
 7. **Background playback verification:** verify lock-screen audio, PiP enter/exit, force-quit behavior, and downloader recovery on a native build/device. iOS cancels native background downloads when a user force-quits the app.
 8. **App identity:** confirm that the `com.zacdevoops.novastreaming` identifiers and seller/developer identity are final before registering the store records.
 

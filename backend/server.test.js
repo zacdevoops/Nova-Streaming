@@ -9,7 +9,7 @@ let backend;
 before(async () => {
   backend = spawn(process.execPath, ["server.js"], {
     cwd: __dirname,
-    env: { ...process.env, NODE_ENV: "production", PORT: String(port), NOVA_DOWNLOAD_ALLOWLIST: "" },
+    env: { ...process.env, NODE_ENV: "production", PORT: String(port) },
     stdio: "ignore"
   });
 
@@ -57,17 +57,13 @@ test("video metadata rejects invalid ids instead of passing arbitrary URLs to yt
   assert.equal((await response.json()).ok, false);
 });
 
-test("download endpoint rejects malformed format ids before running yt-dlp", async () => {
-  const response = await fetch(`${baseUrl}/api/download/dQw4w9WgXcQ?formatId=../../etc/passwd`);
-  assert.equal(response.status, 400);
-  assert.deepEqual(await response.json(), {
-    ok: false,
-    error: "A valid video id and format id are required"
-  });
-});
-
-test("download endpoint denies items without an explicit rights allowlist entry", async () => {
-  const response = await fetch(`${baseUrl}/api/download/dQw4w9WgXcQ?formatId=18`);
-  assert.equal(response.status, 403);
-  assert.equal((await response.json()).ok, false);
+test("YouTube playback, proxy, and download endpoints are not exposed", async () => {
+  for (const path of [
+    "/api/playback/dQw4w9WgXcQ",
+    "/api/stream/dQw4w9WgXcQ",
+    "/api/download/dQw4w9WgXcQ?formatId=18"
+  ]) {
+    const response = await fetch(`${baseUrl}${path}`);
+    assert.equal(response.status, 404, `${path} must not exist`);
+  }
 });

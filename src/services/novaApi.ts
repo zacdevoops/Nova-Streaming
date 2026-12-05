@@ -9,11 +9,16 @@ export type NovaApiItem = {
   views?: string;
   category: Exclude<NovaCategory, "all">;
   source: "yt-dlp";
+  provider: "youtube";
   url: string;
   description?: string;
   thumbnails?: string[];
-  formats?: NovaApiFormat[];
-  downloadsAllowed?: boolean;
+  formats?: NovaDownloadFormat[];
+  downloadAuthorization?: {
+    source: "rss-podcast" | "open-media";
+    license: string;
+    verified: true;
+  };
 };
 
 export type NovaDownloadQuality = "4K" | "1440p" | "1080p" | "720p" | "480p" | "360p" | "MP3" | "M4A";
@@ -31,9 +36,8 @@ export type NovaDownloadFormat = {
   hasVideo?: boolean;
   requiresMerge?: boolean;
   audioFormatId?: string;
+  downloadUrl?: string;
 };
-
-export type NovaApiFormat = NovaDownloadFormat;
 
 type TrendingResponse = {
   ok: boolean;
@@ -45,29 +49,6 @@ type TrendingResponse = {
 type VideoResponse = {
   ok: boolean;
   item?: NovaApiItem;
-  error?: string;
-};
-
-export type NovaPlayback = {
-  id: string;
-  title: string;
-  channel: string;
-  thumbnail: string;
-  duration?: string;
-  url?: string;
-  sourceUrl?: string;
-  streamUrl: string;
-  streamType: "video" | "audio";
-  kind?: "video" | "audio";
-  ext?: string;
-  mimeType?: string;
-  headers?: Record<string, string>;
-  formats?: NovaDownloadFormat[];
-};
-
-type PlaybackResponse = {
-  ok: boolean;
-  playback?: NovaPlayback;
   error?: string;
 };
 
@@ -129,33 +110,6 @@ export async function fetchVideoDetails(id: string) {
   const body = await requestJson<VideoResponse>(`/api/video/${encodeURIComponent(id)}`, 22000);
   if (!body.item) throw new Error(body.error || "Video not found");
   return body.item;
-}
-
-export async function getPlayback(id: string, options?: { mode?: "video" | "audio" }) {
-  const mode = options?.mode === "audio" ? "audio" : "video";
-  const suffix = mode === "audio" ? "?mode=audio" : "";
-  const body = await requestJson<PlaybackResponse>(`/api/playback/${encodeURIComponent(id)}${suffix}`, 22000);
-  if (!body.playback?.streamUrl) throw new Error(body.error || "No playable stream found");
-  const streamType = body.playback.streamType || body.playback.kind || mode;
-  return {
-    ...body.playback,
-    streamType,
-    sourceUrl: body.playback.sourceUrl || body.playback.url
-  };
-}
-
-export function getAudioPlayback(id: string) {
-  return getPlayback(id, { mode: "audio" });
-}
-
-export function getStreamProxyUrl(id: string, options?: { mode?: "video" | "audio" }) {
-  const suffix = options?.mode === "audio" ? "?mode=audio" : "";
-  return `${API_URL}/api/stream/${encodeURIComponent(id)}${suffix}`;
-}
-
-export function getDownloadUrl(id: string, formatId: string) {
-  const params = new URLSearchParams({ formatId });
-  return `${API_URL}/api/download/${encodeURIComponent(id)}?${params.toString()}`;
 }
 
 export async function checkHealth() {
