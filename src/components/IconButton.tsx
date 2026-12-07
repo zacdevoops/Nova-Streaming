@@ -6,8 +6,9 @@ type IconButtonProps = {
   icon: keyof typeof Ionicons.glyphMap;
   onPress?: () => void;
   size?: number;
+  accessibilityLabel?: string;
 };
 
-export function IconButton({ icon, onPress, size = 44 }: IconButtonProps) {
-  return <GlassIconButton icon={icon} onPress={onPress} size={size} />;
+export function IconButton({ icon, onPress, size = 44, accessibilityLabel }: IconButtonProps) {
+  return <GlassIconButton icon={icon} onPress={onPress} size={size} accessibilityLabel={accessibilityLabel} />;
 }

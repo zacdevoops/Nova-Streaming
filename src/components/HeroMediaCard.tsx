@@ -1,5 +1,6 @@
 import { LinearGradient } from "expo-linear-gradient";
 import React from "react";
+import { Ionicons } from "@expo/vector-icons";
 import { Image, Pressable, StyleSheet, Text, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { theme } from "../theme";
@@ -21,9 +22,8 @@ type HeroMediaCardProps = {
   badge: string;
   dots: number;
   activeDot: number;
-  onOpen: () => void;
+  onPlay: () => void;
   onSearch: () => void;
-  onSettings: () => void;
   onDotPress?: (index: number) => void;
 };
 
@@ -32,24 +32,43 @@ export function HeroMediaCard({
   badge,
   dots,
   activeDot,
-  onOpen,
+  onPlay,
   onSearch,
-  onSettings,
   onDotPress
 }: HeroMediaCardProps) {
   const insets = useSafeAreaInsets();
 
   return (
-    <Pressable onPress={onOpen} style={styles.hero}>
-      <Image source={{ uri: item.thumb || item.hero }} style={styles.image} resizeMode="cover" />
+    <View style={styles.hero}>
+      <Image source={{ uri: item.thumb || item.hero }} style={styles.image} resizeMode="cover" pointerEvents="none" />
       <LinearGradient
         colors={["rgba(5,5,6,0.38)", "rgba(5,5,6,0.08)", "rgba(5,5,6,0.22)", "rgba(5,5,6,0.92)"]}
         locations={[0, 0.22, 0.52, 1]}
         style={StyleSheet.absoluteFill}
+        pointerEvents="none"
       />
-      <View style={[styles.actions, { top: insets.top + 8 }]} pointerEvents="box-none">
-        <GlassIconButton icon="search" onPress={onSearch} accessibilityLabel="Search" />
-        <GlassIconButton icon="settings-outline" onPress={onSettings} accessibilityLabel="Settings" />
+      <Pressable
+        onPress={onPlay}
+        style={StyleSheet.absoluteFill}
+        accessibilityRole="button"
+        accessibilityLabel={`Play ${item.title}`}
+        accessibilityHint="Starts video playback"
+      />
+      <Pressable
+        onPress={onPlay}
+        style={styles.playButton}
+        accessibilityRole="button"
+        accessibilityLabel={`Play ${item.title}`}
+        accessibilityHint="Starts video playback"
+      >
+        <Ionicons name="play" size={25} color={theme.text} />
+      </Pressable>
+      <View style={[styles.actions, { top: insets.top + 8 }]}>
+        <GlassIconButton
+          icon="search"
+          onPress={onSearch}
+          accessibilityLabel="Search"
+        />
       </View>
       <View style={styles.copy} pointerEvents="box-none">
         <View style={styles.badge}>
@@ -63,13 +82,18 @@ export function HeroMediaCard({
               <Pressable
                 key={`hero-dot-${index}`}
                 onPress={() => onDotPress?.(index)}
-                style={[styles.dot, index === activeDot && styles.dotActive]}
-              />
+                style={styles.dotTouch}
+                accessibilityRole="button"
+                accessibilityLabel={`Show featured video ${index + 1}`}
+                accessibilityState={{ selected: index === activeDot }}
+              >
+                <View style={[styles.dot, index === activeDot && styles.dotActive]} />
+              </Pressable>
             ))}
           </View>
         ) : null}
       </View>
-    </Pressable>
+    </View>
   );
 }
 
@@ -93,15 +117,30 @@ const styles = StyleSheet.create({
   actions: {
     position: "absolute",
     right: 16,
+    zIndex: 3,
+    alignItems: "center"
+  },
+  playButton: {
+    position: "absolute",
+    top: "40%",
+    alignSelf: "center",
     zIndex: 2,
+    width: 58,
+    height: 58,
+    borderRadius: 29,
     alignItems: "center",
-    gap: 10
+    justifyContent: "center",
+    paddingLeft: 3,
+    backgroundColor: "rgba(14,13,11,0.58)",
+    borderWidth: 1,
+    borderColor: "rgba(255,255,255,0.28)"
   },
   copy: {
     position: "absolute",
     left: 24,
     right: 24,
-    bottom: 12
+    bottom: 12,
+    zIndex: 2
   },
   badge: {
     alignSelf: "flex-start",
@@ -134,8 +173,15 @@ const styles = StyleSheet.create({
   dots: {
     flexDirection: "row",
     justifyContent: "center",
-    gap: 7,
+    gap: 0,
     marginTop: 10
+  },
+  dotTouch: {
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    alignItems: "center",
+    justifyContent: "center"
   },
   dot: {
     width: 7,

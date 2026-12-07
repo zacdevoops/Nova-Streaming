@@ -1,6 +1,10 @@
 import React, { forwardRef, useCallback, useEffect, useImperativeHandle, useRef } from "react";
 import YoutubePlayer, { PLAYER_STATES, YoutubeIframeRef } from "react-native-youtube-iframe";
 import { StyleProp, ViewStyle } from "react-native";
+import appConfig from "../../app.json";
+
+const appIdentifier = appConfig.expo.ios.bundleIdentifier || appConfig.expo.android.package;
+const youtubeBaseUrl = `https://${appIdentifier.toLowerCase()}`;
 
 export type YouTubeEmbedHandle = {
   seekTo: (positionMillis: number) => void;
@@ -16,6 +20,7 @@ type Props = {
   style?: StyleProp<ViewStyle>;
   onStateChange: (state: PLAYER_STATES) => void;
   onPositionChange: (positionMillis: number, durationMillis: number) => void;
+  onInteraction?: () => void;
   onError: (message: string) => void;
 };
 
@@ -28,6 +33,7 @@ export const YouTubeEmbed = forwardRef<YouTubeEmbedHandle, Props>(function YouTu
   style,
   onStateChange,
   onPositionChange,
+  onInteraction,
   onError
 }, forwardedRef) {
   const playerRef = useRef<YoutubeIframeRef | null>(null);
@@ -94,13 +100,15 @@ export const YouTubeEmbed = forwardRef<YouTubeEmbedHandle, Props>(function YouTu
       }}
       initialPlayerParams={{ controls: true, start: Math.floor(startPositionMillis / 1000) }}
       useLocalHTML
+      baseUrlOverride={youtubeBaseUrl}
       viewContainerStyle={style}
       webViewProps={{
         allowsInlineMediaPlayback: true,
         javaScriptEnabled: true,
         mediaPlaybackRequiresUserAction: false,
         scrollEnabled: false,
-        bounces: false
+        bounces: false,
+        onTouchStart: onInteraction
       }}
     />
   );

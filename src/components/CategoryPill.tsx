@@ -12,6 +12,9 @@ export function CategoryPill({ label, active, onPress }: CategoryPillProps) {
   return (
     <Pressable
       onPress={onPress}
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      accessibilityState={{ selected: Boolean(active) }}
       style={({ pressed }) => [
         styles.pill,
         active && styles.pillActive,
@@ -25,7 +28,7 @@ export function CategoryPill({ label, active, onPress }: CategoryPillProps) {
 
 const styles = StyleSheet.create({
   pill: {
-    height: 38,
+    minHeight: 44,
     borderRadius: theme.radiusPill,
     paddingHorizontal: 14,
     alignItems: "center",

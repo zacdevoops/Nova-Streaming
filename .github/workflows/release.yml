@@ -10,7 +10,7 @@ on:
         options: [all, ios, android]
         default: all
       api_url:
-        description: Public HTTPS base URL for the deployed NOVA backend
+        description: Public HTTPS base URL for the deployed NOVA Worker
         required: true
         type: string
 
@@ -27,14 +27,14 @@ jobs:
       - run: npm run typecheck
       - name: Validate release settings
         env:
-          NOVA_API_URL: ${{ inputs.api_url }}
+          PUBLIC_API_URL: ${{ inputs.api_url }}
         run: |
-          node -e 'const url = new URL(process.env.NOVA_API_URL); if (url.protocol !== "https:") process.exit(1);'
+          node -e 'const url = new URL(process.env.PUBLIC_API_URL); if (url.protocol !== "https:") process.exit(1);'
       - name: Configure production API URL
         env:
           EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
-          NOVA_API_URL: ${{ inputs.api_url }}
-        run: npx --yes eas-cli env:set production --name EXPO_PUBLIC_NOVA_API_URL --value "$NOVA_API_URL" --visibility plaintext --scope project --non-interactive
+          PUBLIC_API_URL: ${{ inputs.api_url }}
+        run: npx --yes eas-cli env:set production --name EXPO_PUBLIC_API_URL --value "$PUBLIC_API_URL" --visibility plaintext --scope project --non-interactive
       - name: Build and submit to test tracks
         env:
           EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}

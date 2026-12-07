@@ -1,5 +1,4 @@
 const expoConfig = require("eslint-config-expo/flat");
-const globals = require("globals");
 
 module.exports = [
   ...expoConfig,
@@ -11,11 +10,6 @@ module.exports = [
       // Expo VideoPlayer is a mutable native control object by design.
       "react-hooks/immutability": "off"
     }
-  },
-  {
-    files: ["backend/**/*.js"],
-    languageOptions: { globals: globals.node },
-    rules: { "expo/no-dynamic-env-var": "off" }
   },
   {
     ignores: ["graphify-out/**", "dist/**", "node_modules/**"]

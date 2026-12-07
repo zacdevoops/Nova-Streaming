@@ -20,8 +20,21 @@ type GlassIconButtonProps = {
 const variantSizes: Record<GlassIconButtonVariant, number> = {
   default: 44,
   primary: 58,
-  small: 42,
+  small: 44,
   large: 58
+};
+
+const iconAccessibilityLabels: Partial<Record<keyof typeof Ionicons.glyphMap, string>> = {
+  search: "Search",
+  "chevron-back": "Back",
+  "chevron-forward": "Open",
+  close: "Close",
+  settings: "Settings",
+  "settings-outline": "Settings",
+  play: "Play",
+  pause: "Pause",
+  "ellipsis-horizontal": "More options",
+  "ellipsis-vertical": "More options"
 };
 
 export function GlassIconButton({
@@ -41,7 +54,8 @@ export function GlassIconButton({
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={accessibilityLabel}
+      accessibilityLabel={accessibilityLabel || iconAccessibilityLabels[icon] || icon.replace(/-/g, " ")}
+      accessibilityState={{ disabled }}
       disabled={disabled}
       onPress={onPress}
       style={({ pressed }) => [

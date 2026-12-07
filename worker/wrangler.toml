@@ -1,0 +1,7 @@
+name = "nova-youtube-api"
+main = "index.ts"
+compatibility_date = "2026-12-06"
+workers_dev = true
+
+[secrets]
+required = ["YOUTUBE_API_KEY"]

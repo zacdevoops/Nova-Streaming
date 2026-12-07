@@ -8,17 +8,14 @@
     "ios": "expo start --ios",
     "android": "expo start --android",
     "web": "expo start --web",
-    "backend": "node backend/server.js",
+    "worker:dev": "wrangler dev --config worker/wrangler.toml",
     "typecheck": "tsc --noEmit",
-    "lint": "eslint App.tsx src backend/server.js backend/server.test.js",
-    "test": "npm --prefix backend test",
-    "release:check": "npm run lint && npm run typecheck && npm test && npx expo-doctor"
+    "lint": "eslint App.tsx src worker",
+    "release:check": "npm run lint && npm run typecheck && npx expo-doctor"
   },
   "dependencies": {
     "@expo/vector-icons": "^15.0.2",
-    "@kesha-antonov/react-native-background-downloader": "^4.7.0",
     "babel-preset-expo": "~58.0.0",
-    "cors": "^2.8.6",
     "expo": "^58.0.22",
     "expo-asset": "~58.0.19",
     "expo-audio": "~58.0.11",
@@ -29,7 +26,6 @@
     "expo-linear-gradient": "~58.0.3",
     "expo-status-bar": "~58.0.4",
     "expo-video": "~58.0.13",
-    "express": "^5.2.1",
     "react": "19.3.0",
     "react-native": "0.88.1",
     "react-native-safe-area-context": "~5.10.1",
@@ -40,6 +36,7 @@
     "@types/react": "~19.3.0",
     "eslint": "^9.39.5",
     "eslint-config-expo": "~58.0.4",
-    "typescript": "~6.0.3"
+    "typescript": "~6.0.3",
+    "wrangler": "^4.171.0"
   }
 }

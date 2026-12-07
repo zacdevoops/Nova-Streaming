@@ -10,5 +10,9 @@ yarn-error.log*
 .env.*.local
 .env.development
 .env.production
+.dev.vars
+.dev.vars.*
+.wrangler/
 node_modules/
 .expo/
+graphify-out/

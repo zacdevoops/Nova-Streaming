@@ -33,7 +33,12 @@ export function MiniPlayerBar({
 }: MiniPlayerBarProps) {
   const fillWidth = `${clampProgress(progress) * 100}%` as DimensionValue;
   return (
-    <Pressable onPress={onPress} style={({ pressed }) => [styles.wrap, { bottom, opacity: pressed ? 0.92 : 1 }]}>
+    <Pressable
+      onPress={onPress}
+      style={({ pressed }) => [styles.wrap, { bottom, opacity: pressed ? 0.92 : 1 }]}
+      accessibilityRole="button"
+      accessibilityLabel={`Return to ${title} video`}
+    >
       <BlurView intensity={28} tint="dark" style={styles.bar}>
         <Image source={{ uri: thumb }} style={styles.thumb} />
         <View style={styles.copy}>
@@ -46,7 +51,7 @@ export function MiniPlayerBar({
         <GlassIconButton
           icon={playing ? "pause" : "play"}
           variant="small"
-          size={42}
+          size={44}
           iconSize={16}
           accessibilityLabel={playing ? "Pause audio" : "Play audio"}
           onPress={(event) => {

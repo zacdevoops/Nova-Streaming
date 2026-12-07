@@ -25,28 +25,43 @@ export function MediaRow({ item, onPress, onPlay, badge }: MediaRowProps) {
   const meta = [item.channel, item.duration, item.views].filter(Boolean).join(" · ");
 
   return (
-    <Pressable onPress={onPress} style={({ pressed }) => [styles.row, { opacity: pressed ? 0.72 : 1 }]}>
-      <View style={styles.thumbWrap}>
-        <Image source={{ uri: item.thumb }} style={styles.thumb} />
-        {item.duration ? (
-          <View style={styles.duration}>
-            <Text style={styles.durationText}>{item.duration}</Text>
-          </View>
-        ) : null}
-      </View>
-      <View style={styles.copy}>
-        {badge ? <Text style={styles.badge}>{badge}</Text> : null}
-        <Text numberOfLines={2} style={styles.title}>{item.title}</Text>
-        <Text numberOfLines={1} style={styles.meta}>{meta}</Text>
-      </View>
+    <View style={styles.row}>
+      <Pressable
+        onPress={onPress}
+        accessibilityRole="button"
+        accessibilityLabel={`${item.title}${meta ? `, ${meta}` : ""}`}
+        accessibilityHint="Opens video details"
+        style={({ pressed }) => [styles.openArea, { opacity: pressed ? 0.78 : 1 }]}
+      >
+        <View style={styles.thumbWrap}>
+          <Image source={{ uri: item.thumb }} style={styles.thumb} />
+          {item.duration ? (
+            <View style={styles.duration}>
+              <Text style={styles.durationText}>{item.duration}</Text>
+            </View>
+          ) : null}
+        </View>
+        <View style={styles.copy}>
+          {badge ? <Text style={styles.badge}>{badge}</Text> : null}
+          <Text numberOfLines={2} style={styles.title}>{item.title}</Text>
+          <Text numberOfLines={1} style={styles.meta}>{meta}</Text>
+        </View>
+      </Pressable>
       {onPlay ? (
-        <Pressable onPress={onPlay} hitSlop={8} style={({ pressed }) => [styles.play, { opacity: pressed ? 0.7 : 1 }]}>
+        <Pressable
+          onPress={onPlay}
+          accessibilityRole="button"
+          accessibilityLabel={`Play ${item.title}`}
+          style={({ pressed }) => [styles.play, { opacity: pressed ? 0.7 : 1 }]}
+        >
           <Ionicons name="play" size={13} color={theme.text} />
         </Pressable>
       ) : (
-        <Ionicons name="ellipsis-horizontal" size={16} color={theme.textMuted} />
+        <View style={styles.rowChevron} pointerEvents="none">
+          <Ionicons name="chevron-forward" size={18} color={theme.textMuted} />
+        </View>
       )}
-    </Pressable>
+    </View>
   );
 }
 
@@ -61,6 +76,13 @@ const styles = StyleSheet.create({
     backgroundColor: theme.card,
     borderWidth: 1,
     borderColor: theme.border
+  },
+  openArea: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 12
   },
   thumbWrap: {
     width: 128,
@@ -111,11 +133,16 @@ const styles = StyleSheet.create({
     marginTop: 4
   },
   play: {
-    width: 28,
-    height: 28,
-    borderRadius: 14,
+    width: 44,
+    height: 44,
+    borderRadius: 22,
     alignItems: "center",
     justifyContent: "center",
     backgroundColor: theme.elevated
+  },
+  rowChevron: {
+    width: 24,
+    alignItems: "center",
+    justifyContent: "center"
   }
 });
