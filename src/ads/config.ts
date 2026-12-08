@@ -1,8 +1,6 @@
 /**
- * Ads are allowed in Home category video lists (native slot after each group of
- * four videos), the Library list/banner, and the Settings banner/reward entry.
- * Keep ad UI out of the Home hero, Details, YouTube player, and mini-player.
- * Never show launch, pre-roll, or mid-roll ads, and hide every slot during playback.
+ * Do not enable ads until YouTube compliance is validated. Ads are prohibited
+ * on pages containing YouTube API data unless the page provides independent value.
  */
 
 export type AdSlotType = "banner" | "native" | "rewarded";

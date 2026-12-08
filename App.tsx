@@ -11,6 +11,7 @@ import {
   Clipboard,
   Image,
   ImageBackground,
+  Linking,
   PanResponder,
   Pressable,
   Share,
@@ -32,6 +33,7 @@ import { MediaRow } from "./src/components/MediaRow";
 import { MiniPlayerBar } from "./src/components/MiniPlayerBar";
 import { AdSlot } from "./src/ads/AdSlot";
 import { ADS_ENABLED } from "./src/ads/config";
+import { NOVA_PRIVACY_POLICY_URL } from "./src/config";
 import { PlayerGlassButton } from "./src/components/PlayerGlassButton";
 import { YouTubeEmbed, YouTubeEmbedHandle } from "./src/components/YouTubeEmbed";
 import { AudioPlayer, AudioStatus, createAudioPlayer, setAudioModeAsync } from "expo-audio";
@@ -69,16 +71,14 @@ type Video = {
 };
 
 function useEdgeBackPanHandlers(onBack: () => void) {
-  const onBackRef = useRef(onBack);
-  onBackRef.current = onBack;
   return useMemo(() => PanResponder.create({
     onMoveShouldSetPanResponder: (_event, gesture) => (
       gesture.x0 <= 28 && gesture.dx > 12 && Math.abs(gesture.dx) > Math.abs(gesture.dy) * 1.25
     ),
     onPanResponderRelease: (_event, gesture) => {
-      if (gesture.dx >= 80 && Math.abs(gesture.dx) > Math.abs(gesture.dy) * 1.25) onBackRef.current();
+      if (gesture.dx >= 80 && Math.abs(gesture.dx) > Math.abs(gesture.dy) * 1.25) onBack();
     }
-  }).panHandlers, []);
+  }).panHandlers, [onBack]);
 }
 
 function VideoMiniWindow({ visible, interactive, hiddenStyle, children }: { visible: boolean; interactive: boolean; hiddenStyle: StyleProp<ViewStyle>; children: React.ReactNode }) {
@@ -97,25 +97,35 @@ function VideoMiniWindow({ visible, interactive, hiddenStyle, children }: { visi
     bottomRight: { x: maxLeft, y: maxTop }
   };
   const initialPosition = corners.bottomRight;
-  const position = useRef(new Animated.ValueXY(initialPosition)).current;
+  const [position] = useState(() => new Animated.ValueXY(initialPosition));
   const positionRef = useRef(initialPosition);
   const cornerRef = useRef<keyof typeof corners>("bottomRight");
   const dragStartRef = useRef(initialPosition);
   const dimensionsRef = useRef({ minLeft, maxLeft, minTop, maxTop, corners });
-  dimensionsRef.current = { minLeft, maxLeft, minTop, maxTop, corners };
   const visibleRef = useRef(visible);
-  visibleRef.current = visible;
+  const [panHandlers, setPanHandlers] = useState<ReturnType<typeof PanResponder.create>["panHandlers"] | null>(null);
 
   useEffect(() => {
-    const target = corners[cornerRef.current];
+    const nextCorners = {
+      topLeft: { x: minLeft, y: minTop },
+      topRight: { x: maxLeft, y: minTop },
+      bottomLeft: { x: minLeft, y: maxTop },
+      bottomRight: { x: maxLeft, y: maxTop }
+    };
+    dimensionsRef.current = { minLeft, maxLeft, minTop, maxTop, corners: nextCorners };
+    const target = nextCorners[cornerRef.current];
     positionRef.current = target;
     position.setValue(target);
-  }, [width, height, insets.top, insets.bottom, position]);
+  }, [minLeft, maxLeft, minTop, maxTop, position]);
 
-  const panHandlers = useMemo(() => {
+  useEffect(() => {
+    visibleRef.current = visible;
+  }, [visible]);
+
+  useEffect(() => {
     const shouldDrag = (_event: unknown, gesture: { dx: number; dy: number }) =>
       visibleRef.current && (Math.abs(gesture.dx) > 4 || Math.abs(gesture.dy) > 4);
-    return PanResponder.create({
+    const responder = PanResponder.create({
       onMoveShouldSetPanResponder: shouldDrag,
       onMoveShouldSetPanResponderCapture: shouldDrag,
       onPanResponderGrant: () => {
@@ -160,7 +170,8 @@ function VideoMiniWindow({ visible, interactive, hiddenStyle, children }: { visi
           mass: 0.8
         }).start();
       }
-    }).panHandlers;
+    });
+    setPanHandlers(responder.panHandlers);
   }, [position]);
 
   return (
@@ -169,7 +180,7 @@ function VideoMiniWindow({ visible, interactive, hiddenStyle, children }: { visi
       style={visible
         ? [styles.videoMiniWindow, { width: miniWidth, height: miniHeight, transform: position.getTranslateTransform() }]
         : hiddenStyle}
-      {...(visible ? panHandlers : {})}
+      {...(visible && panHandlers ? panHandlers : {})}
     >
       {children}
     </Animated.View>
@@ -333,13 +344,13 @@ function useInlineStream(video: Video, player: VideoPlayer) {
     return () => { statusSub.remove(); playingSub.remove(); };
   }, [player, video.id]);
 
-  const onStatus = () => ({
+  const onStatus = useCallback(() => ({
     playing: Boolean(player.playing),
     buffering: player.status === "loading" || buffering,
     ended: false,
     positionMillis: Math.round((player.currentTime || 0) * 1000),
     durationMillis: Math.round((player.duration || 0) * 1000)
-  });
+  }), [player, buffering]);
 
   return { streamError, buffering, onStatus };
 }
@@ -479,7 +490,9 @@ export default function App() {
     player.staysActiveInBackground = true;
     return player;
   });
-  miniPlayerTrackRef.current = miniPlayerTrack;
+  useEffect(() => {
+    miniPlayerTrackRef.current = miniPlayerTrack;
+  }, [miniPlayerTrack]);
 
   useEffect(() => {
     return () => {
@@ -902,7 +915,12 @@ export default function App() {
     unloadAudio();
     setAudioError(null);
     setMiniPlayerTrack(video);
-    setAudioModeAsync({ playsInSilentMode: true, shouldPlayInBackground: true, interruptionMode: "doNotMix" }).catch(() => undefined);
+    const isLocalAudioFile = video.localFileType === "audio" && Boolean(video.localFileUri);
+    setAudioModeAsync({
+      playsInSilentMode: true,
+      shouldPlayInBackground: isLocalAudioFile,
+      interruptionMode: "doNotMix"
+    }).catch(() => undefined);
 
     try {
       let sound = createAudioPlayer({ uri: audioUri }, { updateInterval: 250 });
@@ -1653,14 +1671,14 @@ function DetailsScreen({
     if (videoMode) return;
     videoPlayer.pause();
     videoPlayer.replaceAsync(null).catch(() => undefined);
-  }, [videoMode]);
+  }, [videoMode, videoPlayer]);
 
-  const clearHideTimer = () => {
+  const clearHideTimer = useCallback(() => {
     if (hideTimer.current) {
       clearTimeout(hideTimer.current);
       hideTimer.current = null;
     }
-  };
+  }, []);
 
   useEffect(() => {
     if (youtubeBackTimer.current) clearTimeout(youtubeBackTimer.current);
@@ -1672,17 +1690,17 @@ function DetailsScreen({
     };
   }, [video.id, isYoutubeVideo, inlineVideo, compactVideo, showLoading, playerError]);
 
-  const scheduleHide = () => {
-    clearHideTimer();
+  const scheduleHide = useCallback(() => {
+    if (hideTimer.current) clearTimeout(hideTimer.current);
     hideTimer.current = setTimeout(() => setOverlayVisible(false), 2000);
-  };
+  }, []);
 
   const revealOverlay = () => {
     setOverlayVisible(true);
     if (playingRef.current) scheduleHide();
   };
 
-  function onVideoStatus() {
+  const onVideoStatus = useCallback(() => {
     const next = onStatus();
     setIsPlaying(next.playing);
     setHasEnded(next.ended);
@@ -1722,7 +1740,7 @@ function DetailsScreen({
       setOverlayVisible(true);
       scheduleHide();
     }
-  }
+  }, [onStatus, videoPlayer, resumePositionMillis, video.id, onPlaybackPositionChange, clearHideTimer, scheduleHide]);
 
   useEffect(() => {
     const player = videoPlayer;
@@ -1736,7 +1754,7 @@ function DetailsScreen({
       setOverlayVisible(true);
     });
     return () => { timeSub.remove(); playingSub.remove(); statusSub.remove(); endSub.remove(); };
-  }, [videoPlayer, video.id]);
+  }, [videoPlayer, video.id, onVideoStatus]);
 
   useEffect(() => {
     setYoutubeError(null);
@@ -1751,7 +1769,7 @@ function DetailsScreen({
     playingRef.current = false;
     clearHideTimer();
     return () => clearHideTimer();
-  }, [video.id, video.streamUrl]);
+  }, [video.id, video.streamUrl, clearHideTimer]);
 
   const toggleInlinePlayback = async () => {
     if (showLoading || playerError) return;
@@ -2260,6 +2278,12 @@ function renderLibraryRows(
 }
 
 function SettingsScreen({ showAds }: { showAds: boolean }) {
+  const openLegalLink = (url: string) => {
+    Linking.openURL(url).catch(() => {
+      Alert.alert("Lien indisponible", "Impossible d’ouvrir cette page pour le moment.");
+    });
+  };
+
   return (
     <View style={styles.plainScreen}>
       <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
@@ -2274,6 +2298,35 @@ function SettingsScreen({ showAds }: { showAds: boolean }) {
           </View>
         </View>
         <Text style={styles.settingsUnavailable}>No additional settings are available yet.</Text>
+        <Text style={styles.screenTitleSmall}>Légal</Text>
+        <Text style={styles.legalNotice}>Ce service utilise les services API YouTube.</Text>
+        <Pressable
+          onPress={() => openLegalLink("https://www.youtube.com/t/terms")}
+          accessibilityRole="link"
+          accessibilityLabel="Conditions d’utilisation YouTube"
+          style={({ pressed }) => [styles.legalLink, pressed && styles.legalLinkPressed]}
+        >
+          <Text style={styles.legalLinkText}>Conditions d’utilisation YouTube</Text>
+          <Ionicons name="open-outline" size={16} color={theme.textMuted} />
+        </Pressable>
+        <Pressable
+          onPress={() => openLegalLink("https://policies.google.com/privacy")}
+          accessibilityRole="link"
+          accessibilityLabel="Politique de confidentialité Google"
+          style={({ pressed }) => [styles.legalLink, pressed && styles.legalLinkPressed]}
+        >
+          <Text style={styles.legalLinkText}>Confidentialité Google</Text>
+          <Ionicons name="open-outline" size={16} color={theme.textMuted} />
+        </Pressable>
+        <Pressable
+          onPress={() => openLegalLink(NOVA_PRIVACY_POLICY_URL)}
+          accessibilityRole="link"
+          accessibilityLabel="Politique de confidentialité NOVA"
+          style={({ pressed }) => [styles.legalLink, pressed && styles.legalLinkPressed]}
+        >
+          <Text style={styles.legalLinkText}>Confidentialité NOVA</Text>
+          <Ionicons name="open-outline" size={16} color={theme.textMuted} />
+        </Pressable>
         {showAds ? (
           <AdSlot
             type="rewarded"
@@ -3454,6 +3507,29 @@ const styles = StyleSheet.create({
     fontSize: 14,
     lineHeight: 20,
     marginTop: 20
+  },
+  legalNotice: {
+    color: theme.muted,
+    fontSize: 13,
+    lineHeight: 19,
+    marginBottom: 6
+  },
+  legalLink: {
+    minHeight: 44,
+    paddingVertical: 9,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    borderBottomWidth: 1,
+    borderBottomColor: "rgba(255,255,255,0.06)"
+  },
+  legalLinkPressed: {
+    opacity: 0.72
+  },
+  legalLinkText: {
+    color: theme.text,
+    fontSize: 14,
+    fontWeight: "600"
   },
   libraryRow: {
     flexDirection: "row",
