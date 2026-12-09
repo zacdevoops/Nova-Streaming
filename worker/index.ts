@@ -76,6 +76,82 @@ function json(data: unknown, status = 200, extraHeaders: HeadersInit = {}) {
   });
 }
 
+const LEGAL_PAGE_STYLE = `
+  :root { color-scheme: dark; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #0e0d0b; color: #f4efe6; font-size: 16px; line-height: 1.65; }
+  main { width: min(100% - 32px, 760px); margin: 0 auto; padding: 32px 0 56px; }
+  header { margin-bottom: 28px; padding-bottom: 20px; border-bottom: 1px solid #302a22; }
+  .brand { margin: 0 0 8px; color: #d6a24a; font-size: 13px; font-weight: 700; letter-spacing: .18em; }
+  h1 { margin: 0; font-size: clamp(28px, 8vw, 38px); line-height: 1.15; }
+  section { margin: 0 0 28px; padding: 20px; border: 1px solid #302a22; border-radius: 18px; background: #1a1814; }
+  section + section { margin-top: 18px; }
+  h2 { margin: 0 0 12px; color: #f0c978; font-size: 21px; line-height: 1.3; }
+  p { margin: 0 0 12px; }
+  p:last-child { margin-bottom: 0; }
+  a { color: #f0c978; text-underline-offset: 3px; overflow-wrap: anywhere; }
+  footer { display: flex; flex-wrap: wrap; gap: 8px 20px; padding: 4px 4px 0; }
+  @media (max-width: 420px) { main { width: min(100% - 24px, 760px); padding-top: 24px; } section { padding: 16px; } }
+`;
+
+const LEGAL_PAGE_CONTENT: Record<"privacy" | "terms", { title: string; french: string; english: string }> = {
+  privacy: {
+    title: "Politique de confidentialité · Privacy Policy",
+    french: `<h2>Français</h2>
+      <p>NOVA est une application de lecture de vidéos et de podcasts. Elle utilise les services API YouTube. Pour en savoir plus, consultez la <a href="https://policies.google.com/privacy" rel="noopener noreferrer">politique de confidentialité de Google</a> et les <a href="https://www.youtube.com/t/terms" rel="noopener noreferrer">conditions d’utilisation de YouTube</a>.</p>
+      <p>Aucun compte n’est nécessaire pour utiliser NOVA. NOVA ne vend pas vos données personnelles. Vos favoris et votre historique restent stockés sur votre appareil.</p>
+      <p>Le serveur peut journaliser temporairement votre adresse IP afin de limiter les abus et protéger le service.</p>
+      <p>Contact : <a href="mailto:ADRESSE">zacdevoops@gmail.com</a></p>`,
+    english: `<h2>English</h2>
+      <p>NOVA is an app for playing videos and podcasts. It uses YouTube API Services. For more information, see Google's <a href="https://policies.google.com/privacy" rel="noopener noreferrer">Privacy Policy</a> and YouTube's <a href="https://www.youtube.com/t/terms" rel="noopener noreferrer">Terms of Service</a>.</p>
+      <p>No account is required to use NOVA. NOVA does not sell personal data. Your favorites and viewing history remain stored on your device.</p>
+      <p>The server may temporarily log your IP address to limit abuse and protect the service.</p>
+      <p>Contact: <a href="mailto:ADRESSE">zacdevoops@gmail.com</a></p>`
+  },
+  terms: {
+    title: "Conditions d’utilisation · Terms of Service",
+    french: `<h2>Français</h2>
+      <p>NOVA est destinée à un usage personnel.</p>
+      <p>Les contenus sont fournis par YouTube et par des flux RSS. Les éditeurs de ces contenus en sont responsables.</p>
+      <p>NOVA ne garantit pas la disponibilité, la continuité ni le maintien d’un contenu ou d’un flux.</p>`,
+    english: `<h2>English</h2>
+      <p>NOVA is intended for personal use.</p>
+      <p>Content is provided by YouTube and RSS feeds. The publishers of that content are responsible for it.</p>
+      <p>NOVA does not guarantee the availability, continuity, or continued presence of any content or feed.</p>`
+  }
+};
+
+function legalPage(pathname: "/privacy" | "/terms") {
+  const page = LEGAL_PAGE_CONTENT[pathname.slice(1) as "privacy" | "terms"];
+  const html = `<!doctype html>
+<html lang="fr">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#0e0d0b">
+    <title>${page.title}</title>
+    <style>${LEGAL_PAGE_STYLE}</style>
+  </head>
+  <body>
+    <main>
+      <header><p class="brand">NOVA</p><h1>${page.title}</h1></header>
+      <section lang="fr">${page.french}</section>
+      <section lang="en">${page.english}</section>
+      <footer><a href="/privacy">Confidentialité · Privacy</a><a href="/terms">Conditions · Terms</a></footer>
+    </main>
+  </body>
+</html>`;
+  return new Response(html, {
+    headers: {
+      "content-type": "text/html; charset=utf-8",
+      "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+      "x-content-type-options": "nosniff",
+      "referrer-policy": "no-referrer",
+      "cache-control": "public, max-age=3600"
+    }
+  });
+}
+
 function withCacheHeaders(response: Response, result: "HIT" | "MISS") {
   const headers = new Headers(response.headers);
   headers.set("x-nova-cache", result);
@@ -259,6 +335,9 @@ export default {
       return json({ ok: false, code: "rate_limiter_unavailable", error: "Request protection is temporarily unavailable." }, 503);
     }
     if (request.method !== "GET") return json({ ok: false, error: "Method not allowed." }, 405);
+    if (url.pathname === "/privacy" || url.pathname === "/terms") {
+      return legalPage(url.pathname);
+    }
     if (url.pathname === "/health") {
       return json({ ok: Boolean(env.YOUTUBE_API_KEY), service: "nova-youtube-data-api-v3" }, env.YOUTUBE_API_KEY ? 200 : 503);
     }
