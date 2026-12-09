@@ -3,5 +3,25 @@ main = "index.ts"
 compatibility_date = "2026-12-06"
 workers_dev = true
 
+# Replace the placeholder ID after running:
+# npx wrangler kv namespace create NOVA_CACHE --config worker/wrangler.toml
+[[kv_namespaces]]
+binding = "NOVA_CACHE"
+id = "41b41335dc254219b886af501230a960"
+
+[[ratelimits]]
+name = "RATE_LIMITER"
+# This integer must be unique among your Cloudflare account's rate-limit namespaces.
+namespace_id = "8751001"
+
+  [ratelimits.simple]
+  limit = 60
+  period = 60
+
 [secrets]
 required = ["YOUTUBE_API_KEY"]
+
+# Future custom-domain route (leave commented while workers.dev is in use):
+# [[routes]]
+# pattern = "api.example.com/*"
+# zone_name = "example.com"

@@ -1,5 +1,16 @@
 interface Env {
   YOUTUBE_API_KEY: string;
+  NOVA_CACHE: KVNamespace;
+  RATE_LIMITER: RateLimit;
+}
+
+interface KVNamespace {
+  get(key: string): Promise<string | null>;
+  put(key: string, value: string, options: { expirationTtl: number }): Promise<void>;
+}
+
+interface RateLimit {
+  limit(options: { key: string }): Promise<{ success: boolean }>;
 }
 
 type Category = "all" | "trending" | "music" | "podcasts" | "news" | "gaming" | "live";
@@ -38,7 +49,6 @@ interface YoutubeResponse<T> {
 }
 
 const API_ROOT = "https://www.googleapis.com/youtube/v3";
-const CACHE_TTL_SECONDS = 300;
 const CATEGORIES = new Set<Category>(["all", "trending", "music", "podcasts", "news", "gaming", "live"]);
 const CATEGORY_QUERIES: Record<Category, string> = {
   all: "popular videos",
@@ -51,7 +61,7 @@ const CATEGORY_QUERIES: Record<Category, string> = {
 };
 
 class ApiError extends Error {
-  constructor(readonly status: number, message: string) {
+  constructor(readonly status: number, message: string, readonly code?: string) {
     super(message);
   }
 }
@@ -61,9 +71,6 @@ function json(data: unknown, status = 200, extraHeaders: HeadersInit = {}) {
     status,
     headers: {
       "content-type": "application/json; charset=utf-8",
-      "access-control-allow-origin": "*",
-      "access-control-allow-methods": "GET, OPTIONS",
-      "access-control-allow-headers": "Content-Type",
       ...extraHeaders
     }
   });
@@ -75,17 +82,37 @@ function withCacheHeaders(response: Response, result: "HIT" | "MISS") {
   return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
 }
 
-async function cachedJson(request: Request, build: () => Promise<unknown>): Promise<Response> {
-  const key = new Request(new URL(request.url).toString(), { method: "GET" });
-  const cache = (caches as CacheStorage & { default: Cache }).default;
-  const hit = await cache.match(key);
-  if (hit) return withCacheHeaders(hit, "HIT");
+async function cacheKey(request: Request) {
+  const url = new URL(request.url);
+  const params = [...url.searchParams.entries()].sort(([keyA, valueA], [keyB, valueB]) => (
+    keyA.localeCompare(keyB) || valueA.localeCompare(valueB)
+  ));
+  const query = new URLSearchParams();
+  for (const [key, value] of params) query.append(key, value);
+  const canonical = `${url.pathname}${params.length ? `?${query.toString()}` : ""}`;
+  if (new TextEncoder().encode(canonical).length <= 512) return canonical;
 
-  const response = json(await build(), 200, {
-    "cache-control": `public, max-age=0, s-maxage=${CACHE_TTL_SECONDS}`
-  });
-  await cache.put(key, response.clone());
-  return withCacheHeaders(response, "MISS");
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(canonical));
+  const hex = [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+  return `${url.pathname}:sha256:${hex}`;
+}
+
+async function cachedJson(env: Env, request: Request, ttlSeconds: number, build: () => Promise<unknown>): Promise<Response> {
+  const key = await cacheKey(request);
+  try {
+    const cached = await env.NOVA_CACHE.get(key);
+    if (cached) return withCacheHeaders(json(JSON.parse(cached)), "HIT");
+  } catch (error) {
+    console.warn("NOVA KV cache read failed; fetching fresh data.", error);
+  }
+
+  const payload = await build();
+  try {
+    await env.NOVA_CACHE.put(key, JSON.stringify(payload), { expirationTtl: ttlSeconds });
+  } catch (error) {
+    console.warn("NOVA KV cache write failed; returning fresh data.", error);
+  }
+  return withCacheHeaders(json(payload, 200, { "cache-control": "no-store" }), "MISS");
 }
 
 async function youtubeGet<T>(env: Env, resource: string, params: Record<string, string>): Promise<YoutubeResponse<T>> {
@@ -97,6 +124,13 @@ async function youtubeGet<T>(env: Env, resource: string, params: Record<string, 
   const response = await fetch(url);
   const payload = await response.json() as YoutubeResponse<T>;
   if (!response.ok) {
+    const reasons = payload.error?.errors?.map((item) => item.reason || "") || [];
+    const isQuotaError = response.status === 403 && reasons.some((reason) => (
+      ["quotaExceeded", "dailyLimitExceeded", "rateLimitExceeded", "userRateLimitExceeded"].includes(reason)
+    ));
+    if (isQuotaError) {
+      throw new ApiError(503, "YouTube API quota has been reached. Please try again later.", "quota");
+    }
     const status = response.status === 403 ? 503 : response.status === 429 ? 429 : 502;
     throw new ApiError(status, response.status === 403
       ? "YouTube Data API rejected the request. Check API enablement, key restrictions, and quota."
@@ -203,18 +237,27 @@ function validateRegion(region: string) {
 }
 
 function errorResponse(error: unknown) {
-  if (error instanceof ApiError) return json({ ok: false, error: error.message }, error.status);
+  if (error instanceof ApiError) {
+    return json({ ok: false, ...(error.code ? { code: error.code } : {}), error: error.message }, error.status);
+  }
   return json({ ok: false, error: "Unexpected Worker error." }, 500);
 }
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
-    if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: {
-      "access-control-allow-origin": "*",
-      "access-control-allow-methods": "GET, OPTIONS",
-      "access-control-allow-headers": "Content-Type"
-    } });
+    try {
+      const ip = request.headers.get("CF-Connecting-IP") || "unknown";
+      const rate = await env.RATE_LIMITER.limit({ key: ip });
+      if (!rate.success) {
+        return json({ ok: false, code: "rate_limited", error: "Rate limit exceeded. Try again shortly." }, 429, {
+          "retry-after": "60"
+        });
+      }
+    } catch (error) {
+      console.error("NOVA rate limiter failed.", error);
+      return json({ ok: false, code: "rate_limiter_unavailable", error: "Request protection is temporarily unavailable." }, 503);
+    }
     if (request.method !== "GET") return json({ ok: false, error: "Method not allowed." }, 405);
     if (url.pathname === "/health") {
       return json({ ok: Boolean(env.YOUTUBE_API_KEY), service: "nova-youtube-data-api-v3" }, env.YOUTUBE_API_KEY ? 200 : 503);
@@ -232,7 +275,7 @@ export default {
         const category = CATEGORIES.has(rawCategory) ? rawCategory : "trending";
         const maxResults = Math.min(Math.max(Number(url.searchParams.get("limit")) || 10, 1), 20);
         const pageToken = url.searchParams.get("pageToken") || undefined;
-        return await cachedJson(request, async () => ({
+        return await cachedJson(env, request, 60 * 60, async () => ({
           ok: true,
           ...(await searchVideos(env, { query, region, category, maxResults, pageToken }))
         }));
@@ -242,7 +285,7 @@ export default {
       if (videoMatch) {
         const id = decodeURIComponent(videoMatch[1]);
         if (!validVideoId(id)) return json({ ok: false, error: "A valid YouTube video id is required." }, 400);
-        return await cachedJson(request, async () => {
+        return await cachedJson(env, request, 24 * 60 * 60, async () => {
           const item = await getVideo(env, id);
           if (!item) throw new ApiError(404, "Video not found.");
           return { ok: true, item };
@@ -257,7 +300,7 @@ export default {
         if (!region) return json({ ok: false, error: "region must be a two-letter country code." }, 400);
         const maxResults = Math.min(Math.max(Number(url.searchParams.get("limit")) || 10, 1), 20);
         const pageToken = url.searchParams.get("pageToken") || undefined;
-        return await cachedJson(request, async () => {
+        const payload = await (async () => {
           const seed = await getVideo(env, id);
           if (!seed) throw new ApiError(404, "Video not found.");
           const result = await searchVideos(env, {
@@ -269,7 +312,8 @@ export default {
           });
           const items = result.items.filter((video) => video.id !== id).slice(0, maxResults);
           return { ok: true, items, nextPageToken: result.nextPageToken };
-        });
+        })();
+        return json(payload);
       }
 
       return json({ ok: false, error: "Not found." }, 404);

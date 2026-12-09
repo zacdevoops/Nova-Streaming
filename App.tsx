@@ -33,13 +33,13 @@ import { MediaRow } from "./src/components/MediaRow";
 import { MiniPlayerBar } from "./src/components/MiniPlayerBar";
 import { AdSlot } from "./src/ads/AdSlot";
 import { ADS_ENABLED } from "./src/ads/config";
-import { NOVA_PRIVACY_POLICY_URL } from "./src/config";
+import { DOWNLOADS_ENABLED, NOVA_PRIVACY_POLICY_URL } from "./src/config";
 import { PlayerGlassButton } from "./src/components/PlayerGlassButton";
 import { YouTubeEmbed, YouTubeEmbedHandle } from "./src/components/YouTubeEmbed";
 import { AudioPlayer, AudioStatus, createAudioPlayer, setAudioModeAsync } from "expo-audio";
 import { createVideoPlayer, isPictureInPictureSupported, VideoPlayer, VideoView } from "expo-video";
 import { PLAYER_STATES } from "react-native-youtube-iframe";
-import { fetchSuggestions, fetchTrending, fetchVideoDetails, NovaApiItem, NovaCategory, searchVideos } from "./src/services/novaApi";
+import { fetchSuggestions, fetchTrending, fetchVideoDetails, isYouTubeQuotaError, NovaApiItem, NovaCategory, searchVideos } from "./src/services/novaApi";
 import { clearAudioSession, readAudioSession, writeAudioSession } from "./src/services/playbackStore";
 import { theme } from "./src/theme";
 
@@ -472,6 +472,7 @@ export default function App() {
   const [searchLoading, setSearchLoading] = useState(false);
   const [searchOffline, setSearchOffline] = useState(false);
   const [detailsLoading, setDetailsLoading] = useState(false);
+  const [apiQuotaExceeded, setApiQuotaExceeded] = useState(false);
   const [playbackResolving, setPlaybackResolving] = useState(false);
   const [playbackError, setPlaybackError] = useState<string | null>(null);
   const [upNext, setUpNext] = useState<Video[]>([]);
@@ -553,12 +554,14 @@ export default function App() {
     fetchTrending(homeCategory, HOME_REGION)
       .then((items) => {
         if (cancelled) return;
+        setApiQuotaExceeded(false);
         const mapped = items.map(apiItemToVideo).filter((item) => item.thumb);
         setHomeItems(mapped.length ? mapped : fallbackVideosFor(homeCategory));
         setHomeOffline(mapped.length === 0);
       })
-      .catch(() => {
+      .catch((error: unknown) => {
         if (cancelled) return;
+        if (isYouTubeQuotaError(error)) setApiQuotaExceeded(true);
         setHomeItems(fallbackVideosFor(homeCategory));
         setHomeOffline(true);
       })
@@ -587,12 +590,14 @@ export default function App() {
       searchVideos(clean, HOME_REGION)
         .then((items) => {
           if (cancelled) return;
+          setApiQuotaExceeded(false);
           const mapped = items.map(apiItemToVideo).filter((item) => item.thumb);
           setSearchItems(mapped);
           setSearchOffline(false);
         })
-        .catch(() => {
+        .catch((error: unknown) => {
           if (cancelled) return;
+          if (isYouTubeQuotaError(error)) setApiQuotaExceeded(true);
           setSearchItems([]);
           setSearchOffline(true);
         })
@@ -623,13 +628,15 @@ export default function App() {
     })
       .then((result) => {
         if (cancelled) return;
+        setApiQuotaExceeded(false);
         const mapped = result.items.map(apiItemToVideo).filter((item) => item.id !== selectedVideo.id && item.thumb);
         setUpNext(mapped.length ? mapped : fallbackVideosFor(selectedVideo.category || "trending").filter((item) => item.id !== selectedVideo.id));
         setUpNextPageToken(result.nextPageToken);
         setUpNextHasMore(mapped.length > 0 && Boolean(result.nextPageToken));
       })
-      .catch(() => {
+      .catch((error: unknown) => {
         if (cancelled) return;
+        if (isYouTubeQuotaError(error)) setApiQuotaExceeded(true);
         setUpNext(fallbackVideosFor(selectedVideo.category || "trending").filter((item) => item.id !== selectedVideo.id));
         setUpNextHasMore(false);
       })
@@ -805,6 +812,7 @@ export default function App() {
 
     fetchVideoDetails(lookupId)
       .then((item) => {
+        setApiQuotaExceeded(false);
         setSelectedVideo((current) => (
           current.id === video.id
             ? {
@@ -818,7 +826,8 @@ export default function App() {
             : current
         ));
       })
-      .catch(() => {
+      .catch((error: unknown) => {
+        if (isYouTubeQuotaError(error)) setApiQuotaExceeded(true);
         setSelectedVideo((current) => current);
       })
       .finally(() => setDetailsLoading(false));
@@ -1047,6 +1056,7 @@ export default function App() {
       video={selectedVideo}
       isFavorite={favorites.includes(selectedVideo.id)}
       loading={detailsLoading}
+      quotaExceeded={apiQuotaExceeded}
       resolving={playbackResolving}
       playbackError={playbackError}
       audioError={audioError}
@@ -1094,6 +1104,7 @@ export default function App() {
       results={searchItems.length ? searchItems : fallbackResults}
       loading={searchLoading}
       offline={searchOffline}
+      quotaExceeded={apiQuotaExceeded}
       onBack={() => setScreen("tabs")}
       onCommitSearch={commitSearch}
       onPlay={playVideo}
@@ -1130,6 +1141,7 @@ export default function App() {
           activeCategory={homeCategory}
           loading={homeLoading}
           offline={homeOffline}
+          quotaExceeded={apiQuotaExceeded}
           showAds={adsAllowed}
           onCategoryChange={setHomeCategory}
           onPlay={playVideo}
@@ -1283,6 +1295,7 @@ function HomeScreen({
   activeCategory,
   loading,
   offline,
+  quotaExceeded,
   showAds,
   onCategoryChange,
   onPlay,
@@ -1292,6 +1305,7 @@ function HomeScreen({
   activeCategory: NovaCategory;
   loading: boolean;
   offline: boolean;
+  quotaExceeded: boolean;
   showAds: boolean;
   onCategoryChange: (category: NovaCategory) => void;
   onPlay: (video: Video) => void;
@@ -1331,10 +1345,10 @@ function HomeScreen({
             />
           ))}
         </ScrollView>
-        {(loading || offline) && (
+        {(loading || offline || quotaExceeded) && (
           <View style={styles.homeStatus}>
-            <Ionicons name={offline ? "cloud-offline-outline" : "sync-outline"} size={15} color={theme.primary2} />
-            <Text style={styles.homeStatusText}>{loading ? "Loading videos..." : "API unavailable, showing local mock content."}</Text>
+            <Ionicons name={quotaExceeded ? "alert-circle-outline" : offline ? "cloud-offline-outline" : "sync-outline"} size={15} color={theme.primary2} />
+            <Text style={styles.homeStatusText}>{quotaExceeded ? "YouTube API quota reached. Showing local fallback content." : loading ? "Loading videos..." : "API unavailable, showing local mock content."}</Text>
           </View>
         )}
         <View style={styles.nightFeed}>
@@ -1364,6 +1378,7 @@ function SearchScreen({
   results,
   loading,
   offline,
+  quotaExceeded,
   onBack,
   onCommitSearch,
   onPlay
@@ -1374,6 +1389,7 @@ function SearchScreen({
   results: Video[];
   loading: boolean;
   offline: boolean;
+  quotaExceeded: boolean;
   onBack: () => void;
   onCommitSearch: (term?: string) => void;
   onPlay: (video: Video) => void;
@@ -1413,7 +1429,8 @@ function SearchScreen({
           <>
             <Text style={styles.screenTitleSmall}>Search Results</Text>
             {loading && <InlineStatus icon="sync-outline" text="Searching..." />}
-            {offline && <InlineStatus icon="cloud-offline-outline" text="API unavailable, showing local fallback results." />}
+            {quotaExceeded ? <InlineStatus icon="alert-circle-outline" text="YouTube API quota reached. Please try again later." /> : null}
+            {offline && !quotaExceeded ? <InlineStatus icon="cloud-offline-outline" text="API unavailable, showing local fallback results." /> : null}
             {!loading && results.length === 0 && <EmptyState icon="search-outline" title="No results" copy="Try a different search query." />}
             <View style={styles.searchResults}>
               {results.map((video) => (
@@ -1483,6 +1500,7 @@ function DetailsScreen({
   video,
   isFavorite,
   loading,
+  quotaExceeded,
   resolving,
   playbackError,
   audioError,
@@ -1518,6 +1536,7 @@ function DetailsScreen({
   video: Video;
   isFavorite: boolean;
   loading: boolean;
+  quotaExceeded: boolean;
   resolving: boolean;
   playbackError: string | null;
   audioError: string | null;
@@ -1997,9 +2016,26 @@ function DetailsScreen({
             {(video.sourceType === "rss-podcast" && video.audioUrl || video.localFileType === "audio" && video.localFileUri) ? (
               <RoundAction icon="musical-notes-outline" label="Audio" onPress={onAudio} />
             ) : null}
+            <RoundAction
+              icon="download-outline"
+              label="Télécharger"
+              disabled={!DOWNLOADS_ENABLED}
+              onPress={() => {
+                if (!DOWNLOADS_ENABLED) {
+                  Alert.alert("Bientôt disponible");
+                  return;
+                }
+                if (video.sourceType !== "rss-podcast" || !video.audioUrl) {
+                  Alert.alert("Téléchargement indisponible", "Seuls les épisodes de podcast RSS confirmés sont admissibles.");
+                  return;
+                }
+                Alert.alert("Bientôt disponible");
+              }}
+            />
             <RoundAction icon="ellipsis-horizontal" label="More" onPress={onActions} />
           </View>
           <Text style={styles.screenTitleSmall}>Up next</Text>
+          {quotaExceeded ? <InlineStatus icon="alert-circle-outline" text="YouTube API quota reached. Please try again later." /> : null}
           {upNextLoading ? <InlineStatus icon="sync-outline" text="Loading suggestions..." /> : null}
           <View style={styles.upNextList}>
             {(upNext.length ? upNext : fallbackVideosFor(video.category || "trending").filter((item) => item.id !== video.id)).map((item) => (
@@ -2459,25 +2495,27 @@ function RoundAction({
   icon,
   label,
   active,
+  disabled = false,
   onPress
 }: {
   icon: keyof typeof Ionicons.glyphMap;
   label: string;
   active?: boolean;
+  disabled?: boolean;
   onPress?: () => void;
 }) {
   return (
     <Pressable
-      style={({ pressed }) => [styles.roundAction, pressed && styles.roundActionPressed]}
+      style={({ pressed }) => [styles.roundAction, disabled && styles.roundActionDisabled, pressed && !disabled && styles.roundActionPressed]}
       onPress={onPress}
       accessibilityRole="button"
       accessibilityLabel={label}
       accessibilityState={{ selected: Boolean(active) }}
     >
       <View style={[styles.roundActionIcon, active && styles.roundActionActive]}>
-        <Ionicons name={icon} size={20} color="#FFFFFF" />
+        <Ionicons name={icon} size={20} color={disabled ? "rgba(255,255,255,0.45)" : "#FFFFFF"} />
       </View>
-      <Text style={styles.roundActionLabel}>{label}</Text>
+      <Text style={[styles.roundActionLabel, disabled && styles.roundActionLabelDisabled]}>{label}</Text>
     </Pressable>
   );
 }
@@ -3304,6 +3342,9 @@ const styles = StyleSheet.create({
   roundActionPressed: {
     opacity: 0.72
   },
+  roundActionDisabled: {
+    opacity: 0.55
+  },
   roundActionIcon: {
     width: 46,
     height: 46,
@@ -3318,6 +3359,9 @@ const styles = StyleSheet.create({
   roundActionLabel: {
     color: theme.text,
     fontSize: 12
+  },
+  roundActionLabelDisabled: {
+    color: "rgba(255,255,255,0.5)"
   },
   playerSafe: {
     flex: 1,

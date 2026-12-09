@@ -27,6 +27,19 @@ type VideoResponse = {
   error?: string;
 };
 
+type ApiErrorPayload = { error?: string; code?: string };
+
+export class NovaApiError extends Error {
+  constructor(message: string, readonly code?: string) {
+    super(message);
+    this.name = "NovaApiError";
+  }
+}
+
+export function isYouTubeQuotaError(error: unknown): error is NovaApiError {
+  return error instanceof NovaApiError && error.code === "quota";
+}
+
 export const NOVA_API_URL = (process.env.EXPO_PUBLIC_API_URL || "http://localhost:8787").replace(/\/+$/, "");
 const DEFAULT_TIMEOUT_MS = 12000;
 
@@ -46,8 +59,8 @@ async function requestJson<T>(path: string, timeoutMs = DEFAULT_TIMEOUT_MS): Pro
 
   try {
     const response = await fetch(`${NOVA_API_URL}${path}`, { signal: controller.signal });
-    const body = await response.json() as T & { error?: string };
-    if (!response.ok) throw new Error(body.error || `Request failed with ${response.status}`);
+    const body = await response.json() as T & ApiErrorPayload;
+    if (!response.ok) throw new NovaApiError(body.error || `Request failed with ${response.status}`, body.code);
     return body;
   } finally {
     clearTimeout(timer);

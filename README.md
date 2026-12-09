@@ -32,13 +32,23 @@ curl 'http://localhost:8787/api/video/VIDEO_ID'
 curl 'http://localhost:8787/api/related/VIDEO_ID?region=MA'
 ```
 
-The Worker exposes `GET /api/search`, `GET /api/video/:id`, and `GET /api/related/:id`. Search responses include normalized video title, channel, thumbnail, duration, and views. Video details add the description. The related route searches with the seed video's title because YouTube removed the former `relatedToVideoId` search parameter.
+The Worker exposes `GET /api/search`, `GET /api/video/:id`, and `GET /api/related/:id`. Search responses include normalized video title, channel, thumbnail, duration, and views. Video details add the description. The related route searches with the seed video's title because YouTube removed the former `relatedToVideoId` search parameter. No CORS headers are returned; the React Native app calls the Worker directly.
 
-The Worker caches successful responses for five minutes with the Cache API. Cache entries are keyed by route and query parameters, so repeated searches and details requests reuse results in the same Cloudflare cache location.
+## Worker production bindings
+
+Create the KV namespace used by the Worker cache:
+
+```bash
+npx wrangler kv namespace create NOVA_CACHE --config worker/wrangler.toml
+```
+
+Copy the namespace ID printed by Wrangler into the `id` field of `[[kv_namespaces]]` in `worker/wrangler.toml`, replacing the all-zero placeholder. The Worker caches successful `/api/search` results (including category and other query parameters) for one hour, and `/api/video/:id` details for 24 hours. Cache keys use the request path plus query parameters sorted by name and value; unusually long keys are SHA-256 hashed to fit Cloudflare KV's key limit. KV read/write failures fall back to fresh API results.
+
+The `RATE_LIMITER` binding is configured for 60 requests per IP per 60-second window. Cloudflare's Rate Limiting binding is approximate and counts are separate by Cloudflare location, so short bursts may exceed the threshold; see [Cloudflare Rate Limiting](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/). `workers_dev = true` remains enabled for the current app URL. A custom-domain route is documented as a commented example in `worker/wrangler.toml`.
+
+When YouTube returns a 403 quota error, the Worker returns HTTP 503 with `{ "ok": false, "code": "quota" }`; the app displays a dedicated quota notice and keeps its local fallback content available.
 
 YouTube's current default quota is **100 `search.list` requests per day**, with each request costing one unit from its separate search quota bucket. Other Data API methods use a separate shared 10,000-unit daily quota. A search also makes a `videos.list` request to enrich results with duration and view counts, so cache hits help reduce both kinds of API calls. See Google's [current quota rules](https://developers.google.com/youtube/data/determine_quota_cost).
-
-Cloudflare's Cache API is available locally with Wrangler. In production, functional Cache API operations require the Worker to be deployed on a custom domain; cache contents are local to the data center that populated them and do not replicate globally. The current `workers.dev` setting is for development/preview; configure a custom domain before relying on this cache for production quota savings. See [Cloudflare Cache API limitations](https://developers.cloudflare.com/workers/runtime-apis/cache/).
 
 ## Start the Expo app
 
